@@ -30,12 +30,12 @@ impl Out {
         for r in [R::REL_X, R::REL_Y, R::REL_WHEEL, R::REL_HWHEEL, R::REL_WHEEL_HI_RES, R::REL_HWHEEL_HI_RES] {
             rel.insert(r);
         }
-        let mouse = VirtualDevice::builder()?.name("deskpad mouse").with_keys(&mk)?.with_relative_axes(&rel)?.build()?;
+        let mouse = VirtualDevice::builder()?.name("ergosteam mouse").with_keys(&mk)?.with_relative_axes(&rel)?.build()?;
         let mut kk = AttributeSet::<KeyCode>::new();
         for c in 1..=248u16 {
             kk.insert(KeyCode::new(c));
         }
-        let kbd = VirtualDevice::builder()?.name("deskpad keyboard").with_keys(&kk)?.build()?;
+        let kbd = VirtualDevice::builder()?.name("ergosteam keyboard").with_keys(&kk)?.build()?;
         Ok(Out { mouse, kbd, rx: 0.0, ry: 0.0, wx: 0.0, wy: 0.0, wx_notch: 0, wy_notch: 0, pending: vec![] })
     }
 

@@ -1,4 +1,4 @@
-//! ~/.config/deskpad/config.toml: what each control does. Re-read whenever the file changes.
+//! ~/.config/ergosteam/config.toml: what each control does. Re-read whenever the file changes.
 
 use evdev::KeyCode;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ pub struct Config {
 pub struct General {
     /// Stop mapping while a Steam game runs (Steam Input takes over).
     pub pause_in_games: bool,
-    /// Holding all of these toggles deskpad on/off.
+    /// Holding all of these toggles ergosteam on/off.
     pub toggle: Vec<String>,
     pub trigger_threshold: f32,
     /// Strength 0-1 of the haptic "clonk" when a trackpad is pressed (0 = off).
@@ -127,7 +127,7 @@ impl Default for Config {
 
 pub fn path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join("deskpad/config.toml")
+    base.join("ergosteam/config.toml")
 }
 
 pub fn load() -> (Config, Option<String>) {
@@ -155,12 +155,12 @@ pub fn load() -> (Config, Option<String>) {
     }
 }
 
-const HEADER: &str = "# deskpad: Steam Controller -> desktop mouse/keyboard. Saved changes apply live.
+const HEADER: &str = "# ergosteam: Steam Controller -> desktop mouse/keyboard. Saved changes apply live.
 # Buttons: a b x y view steam menu qam ls rs lb rb lt rt up down left right
 #          lp1 lp2 rp1 rp2 (back paddles)  lpad rpad (pressing a trackpad)
 #          ls_touch rs_touch (thumb on a stick)  lgrip rgrip (grip sensors)
 # Actions: click:left|right|middle|back|forward   key:ctrl+shift+t   cmd:<shell command>
-#          scroll:up|down|left|right   toggle (deskpad on/off)   none
+#          scroll:up|down|left|right   toggle (ergosteam on/off)   none
 # Pads: mode = mouse | scroll | none     Sticks: mode = scroll | mouse | arrows | none
 
 ";

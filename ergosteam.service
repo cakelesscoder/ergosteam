@@ -1,10 +1,10 @@
 [Unit]
-Description=deskpad: Steam Controller as desktop mouse/keyboard
+Description=ergosteam: Steam Controller as desktop mouse/keyboard
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=%h/.local/bin/deskpad
+ExecStart=%h/.local/bin/ergosteam
 Restart=on-failure
 RestartSec=2
 

@@ -1,4 +1,4 @@
-//! deskpad settings: edits ~/.config/deskpad/config.toml (the service reloads it live) and shows
+//! ergosteam settings: edits ~/.config/ergosteam/config.toml (the service reloads it live) and shows
 //! the controller live over the service's socket. Themed from pywal like the other apps.
 
 use serde_json::Value;
@@ -15,10 +15,10 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
 fn config_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("deskpad/config.toml")
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("ergosteam/config.toml")
 }
 fn socket_path() -> PathBuf {
-    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("deskpad.sock")
+    PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("ergosteam.sock")
 }
 
 #[tauri::command]
@@ -62,14 +62,14 @@ struct Conn(Mutex<Option<UnixStream>>);
 #[tauri::command]
 fn service_cmd(cmd: String, conn: tauri::State<Conn>) -> Res<()> {
     let mut g = conn.0.lock().unwrap();
-    let s = g.as_mut().ok_or("deskpad service isn't running")?;
+    let s = g.as_mut().ok_or("ergosteam service isn't running")?;
     s.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn start_service() -> Res<()> {
-    let ok = std::process::Command::new("systemctl").args(["--user", "restart", "deskpad.service"]).status().map_err(|e| e.to_string())?;
-    if ok.success() { Ok(()) } else { Err("systemctl --user restart deskpad failed".into()) }
+    let ok = std::process::Command::new("systemctl").args(["--user", "restart", "ergosteam.service"]).status().map_err(|e| e.to_string())?;
+    if ok.success() { Ok(()) } else { Err("systemctl --user restart ergosteam failed".into()) }
 }
 
 /// Relay the service's live status lines to the page as "status" events; reconnect as needed.
@@ -103,5 +103,5 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![get_config, save_config, read_pywal, read_wallpaper, service_cmd, start_service])
         .run(tauri::generate_context!())
-        .expect("error while running deskpad");
+        .expect("error while running ergosteam");
 }

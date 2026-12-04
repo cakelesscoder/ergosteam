@@ -1,4 +1,4 @@
-//! deskpad: Steam Controller as a desktop mouse/keyboard on Wayland.
+//! ergosteam: Steam Controller as a desktop mouse/keyboard on Wayland.
 //!
 //! Reads the controller with SDL3 (HIDAPI, works with or without Steam) and writes to a virtual
 //! uinput mouse + keyboard, so the cursor, clicks, scrolling and keys reach niri and every app.
@@ -99,7 +99,7 @@ impl App {
             }
         }
         if let Some(e) = &err {
-            eprintln!("deskpad: {e}");
+            eprintln!("ergosteam: {e}");
         }
         self.release_all();
         self.cfg = cfg;
@@ -176,7 +176,7 @@ impl App {
                 return;
             }
             if !self.actions.contains_key(name) {
-                eprintln!("deskpad: {name} pressed (unmapped)");
+                eprintln!("ergosteam: {name} pressed (unmapped)");
             }
             if let Some(a) = self.actions.get(name).cloned() {
                 self.fire(&a, true);
@@ -420,7 +420,7 @@ impl App {
             let n = SDL_GetGamepadName(g);
             if n.is_null() { "Gamepad".into() } else { CStr::from_ptr(n).to_string_lossy().into_owned() }
         };
-        eprintln!("deskpad: connected {}", self.name);
+        eprintln!("ergosteam: connected {}", self.name);
     }
 
     fn close(&mut self, id: SDL_JoystickID) {
@@ -433,7 +433,7 @@ impl App {
         self.hid = None;
         unsafe { SDL_CloseGamepad(self.pad) };
         self.pad = std::ptr::null_mut();
-        eprintln!("deskpad: disconnected");
+        eprintln!("ergosteam: disconnected");
         // Another controller may be plugged in.
         unsafe {
             let mut n = 0;
@@ -504,14 +504,14 @@ fn main() {
     unsafe {
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
         if !SDL_Init(SDL_INIT_GAMEPAD) {
-            eprintln!("deskpad: SDL_Init failed: {}", CStr::from_ptr(SDL_GetError()).to_string_lossy());
+            eprintln!("ergosteam: SDL_Init failed: {}", CStr::from_ptr(SDL_GetError()).to_string_lossy());
             std::process::exit(1);
         }
     }
     let out = match out::Out::new() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("deskpad: can't create uinput devices ({e}); is /dev/uinput writable (input group)?");
+            eprintln!("ergosteam: can't create uinput devices ({e}); is /dev/uinput writable (input group)?");
             std::process::exit(1);
         }
     };
@@ -534,9 +534,9 @@ fn main() {
     };
     app.reload();
 
-    let sock = runtime_dir().join("deskpad.sock");
+    let sock = runtime_dir().join("ergosteam.sock");
     if UnixStream::connect(&sock).is_ok() {
-        eprintln!("deskpad: already running");
+        eprintln!("ergosteam: already running");
         std::process::exit(0);
     }
     let _ = std::fs::remove_file(&sock);
@@ -573,7 +573,7 @@ fn main() {
                     && (0..2).contains(&ev.gtouchpad.touchpad)
                 {
                     let tp = ev.gtouchpad;
-                    if std::env::var_os("DESKPAD_DEBUG").is_some() { eprintln!("pad {} p={:.3}", tp.touchpad, tp.pressure); }
+                    if std::env::var_os("ERGOSTEAM_DEBUG").is_some() { eprintln!("pad {} p={:.3}", tp.touchpad, tp.pressure); }
                     app.touch(tp.touchpad as usize, t != SDL_EVENT_GAMEPAD_TOUCHPAD_UP.0, tp.x, tp.y, tp.timestamp);
                 }
             }
@@ -591,7 +591,7 @@ fn main() {
             let m = std::fs::metadata(config::path()).and_then(|m| m.modified()).ok();
             if m != app.cfg_mtime {
                 app.reload();
-                eprintln!("deskpad: config reloaded");
+                eprintln!("ergosteam: config reloaded");
             }
             let g = app.cfg.general.pause_in_games && steam_game_running();
             if g != app.game_pause {
@@ -599,7 +599,7 @@ fn main() {
                 if g {
                     app.release_all();
                 }
-                eprintln!("deskpad: {}", if g { "paused (Steam game)" } else { "resumed" });
+                eprintln!("ergosteam: {}", if g { "paused (Steam game)" } else { "resumed" });
             }
         }
 

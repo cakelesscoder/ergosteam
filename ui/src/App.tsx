@@ -90,7 +90,7 @@ export function App() {
     <div className="app">
       <div className="wall" />
       <header className="bar glass">
-        <div className="brand"><span className="dot" />deskpad</div>
+        <div className="brand"><span className="dot" />ergosteam</div>
         <StatusPill status={status} />
         <div className="spacer" />
         {saved !== "idle" && <span className="muted">{saved === "saving" ? "Saving…" : "Saved · applied live"}</span>}
@@ -163,7 +163,7 @@ function describe(a: string | undefined): string {
   if (k === "click") return `${v[0].toUpperCase()}${v.slice(1)} click`;
   if (k === "key") return v.split("+").map((x) => (x.length === 1 ? x.toUpperCase() : x[0].toUpperCase() + x.slice(1))).join(" + ");
   if (k === "scroll") return `Scroll ${v}`;
-  if (k === "toggle") return "Toggle deskpad";
+  if (k === "toggle") return "Toggle ergosteam";
   if (k === "cmd") return v.startsWith("niri msg action ") ? `niri: ${v.slice(16)}` : v;
   return a;
 }
@@ -211,7 +211,7 @@ function StickEditor({ s, set }: { s: Stick; set: (fn: (s: Stick) => void) => vo
   );
 }
 
-const KIND: [string, string][] = [["none", "Nothing"], ["click", "Mouse click"], ["key", "Keys"], ["cmd", "Command"], ["scroll", "Scroll"], ["toggle", "Toggle deskpad"]];
+const KIND: [string, string][] = [["none", "Nothing"], ["click", "Mouse click"], ["key", "Keys"], ["cmd", "Command"], ["scroll", "Scroll"], ["toggle", "Toggle ergosteam"]];
 
 function ActionEditor({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const [kind, ...rest] = value.split(":");

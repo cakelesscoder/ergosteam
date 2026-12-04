@@ -552,17 +552,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deskpad-ui"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -726,6 +715,17 @@ dependencies = [
  "serde",
  "serde_core",
  "typeid",
+]
+
+[[package]]
+name = "ergosteam-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
