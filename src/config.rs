@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 pub const BUTTONS: [&str; 26] = [
     "a", "b", "x", "y", "view", "steam", "menu", "ls", "rs", "lb", "rb", "up", "down", "left", "right", "qam",
-    "rp1", "lp1", "rp2", "lp2", "lpad", "rpad", "rs_touch", "ls_touch", "rgrip", "lgrip",
+    "rp1", "lp1", "rp2", "lp2", "lpad", "rpad", "ls_touch", "rs_touch", "lgrip", "rgrip",
 ];
 /// Triggers act as buttons too (past `trigger_threshold`).
 pub const LT: &str = "lt";
