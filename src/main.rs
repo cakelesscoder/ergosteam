@@ -1,0 +1,639 @@
+//! deskpad: Steam Controller as a desktop mouse/keyboard on Wayland.
+//!
+//! Reads the controller with SDL3 (HIDAPI, works with or without Steam) and writes to a virtual
+//! uinput mouse + keyboard, so the cursor, clicks, scrolling and keys reach niri and every app.
+//! Idle cost: the loop sleeps in SDL_WaitEventTimeout and only ticks fast while a stick is held.
+
+mod config;
+mod out;
+
+use config::{Action, Config, BUTTONS, LT, RT};
+use sdl3_sys::everything::*;
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+struct Client {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Finger {
+    down: bool,
+    /// Raw position (for the UI).
+    x: f32,
+    y: f32,
+    /// One-euro filtered position and its filtered velocity (pad widths/s).
+    fx: f32,
+    fy: f32,
+    dx: f32,
+    dy: f32,
+    t: u64,
+    /// Cursor velocity in px/s, for inertia.
+    vx: f32,
+    vy: f32,
+    coast: bool,
+    /// Distance since the last haptic tick (px, or notches when scrolling).
+    travel: f32,
+    last_pulse: Option<Instant>,
+    /// Ignore motion until then (a press or release wobbles the finger).
+    freeze: Option<Instant>,
+    /// Tap detection: when and where the finger landed, how far it went, and whether it pushed.
+    landed: Option<Instant>,
+    sx: f32,
+    sy: f32,
+    wander: f32,
+    pushed: bool,
+}
+
+const HAPTIC_TICK: u8 = 1;
+const HAPTIC_CLICK: u8 = 2;
+
+fn alpha(dt: f32, cutoff: f32) -> f32 {
+    1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * cutoff * dt))
+}
+
+struct App {
+    cfg: Config,
+    actions: HashMap<String, Action>,
+    error: Option<String>,
+    cfg_mtime: Option<SystemTime>,
+    out: out::Out,
+    pad: *mut SDL_Gamepad,
+    pad_id: SDL_JoystickID,
+    /// The controller's hidraw node: haptic effects (tick/click) go straight to the pad actuators.
+    hid: Option<std::fs::File>,
+    name: String,
+    /// Buttons currently down (by name) and the action each fired, so release matches press.
+    held: HashMap<String, Action>,
+    down: Vec<String>,
+    fingers: [Finger; 2],
+    manual_pause: bool,
+    game_pause: bool,
+    arrows: [bool; 4],
+}
+
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+
+impl App {
+    fn paused(&self) -> bool {
+        self.manual_pause || self.game_pause
+    }
+
+    fn reload(&mut self) {
+        let (cfg, mut err) = config::load();
+        let mut actions = HashMap::new();
+        for (k, v) in &cfg.buttons {
+            match Action::parse(v) {
+                Ok(a) => {
+                    actions.insert(k.clone(), a);
+                }
+                Err(e) => err = Some(format!("{k}: {e}")),
+            }
+        }
+        if let Some(e) = &err {
+            eprintln!("deskpad: {e}");
+        }
+        self.release_all();
+        self.cfg = cfg;
+        self.actions = actions;
+        self.error = err;
+        self.cfg_mtime = std::fs::metadata(config::path()).and_then(|m| m.modified()).ok();
+    }
+
+    fn release_all(&mut self) {
+        for (_, a) in std::mem::take(&mut self.held) {
+            self.fire(&a, false);
+        }
+        self.set_arrows([false; 4]);
+        self.out.flush();
+    }
+
+    fn set_paused(&mut self, manual: bool) {
+        self.manual_pause = manual;
+        if self.paused() {
+            self.release_all();
+        }
+    }
+
+    fn fire(&mut self, a: &Action, down: bool) {
+        match a {
+            Action::None => {}
+            Action::Click(k) => self.out.key(*k, down),
+            Action::Keys(ks) => {
+                if down {
+                    ks.iter().for_each(|k| self.out.key(*k, true));
+                } else {
+                    ks.iter().rev().for_each(|k| self.out.key(*k, false));
+                }
+            }
+            Action::Cmd(c) if down => {
+                let _ = std::process::Command::new("sh").arg("-c").arg(c).spawn();
+            }
+            Action::Scroll(x, y) if down => self.out.scroll(*x as f32, *y as f32),
+            Action::Toggle if down => {
+                let m = !self.manual_pause;
+                self.set_paused(m);
+            }
+            _ => {}
+        }
+    }
+
+    fn button(&mut self, name: &str, down: bool) {
+        // Pressing a trackpad: a firm clonk on the way down, a lighter one on release, and the
+        // cursor held still for a moment so the press doesn't nudge it.
+        if let Some(pad) = ["lpad", "rpad"].iter().position(|p| *p == name) {
+            let h = self.cfg.general.click_haptics;
+            self.effect(pad, HAPTIC_CLICK, if down { h } else { h * 0.4 });
+            let f = &mut self.fingers[pad];
+            if down {
+                f.pushed = true;
+            }
+            f.freeze = Some(Instant::now() + Duration::from_millis(if down { 90 } else { 60 }));
+            f.vx = 0.0;
+            f.vy = 0.0;
+        }
+        if down {
+            if !self.down.iter().any(|b| b == name) {
+                self.down.push(name.to_string());
+            }
+            // Toggle chord: completes on this press, which then does nothing else.
+            let chord = &self.cfg.general.toggle;
+            if !chord.is_empty() && chord.iter().any(|c| c == name) && chord.iter().all(|c| self.down.contains(c)) {
+                let m = !self.manual_pause;
+                self.release_all();
+                self.set_paused(m);
+                return;
+            }
+            if self.paused() {
+                return;
+            }
+            if !self.actions.contains_key(name) {
+                eprintln!("deskpad: {name} pressed (unmapped)");
+            }
+            if let Some(a) = self.actions.get(name).cloned() {
+                self.fire(&a, true);
+                self.held.insert(name.to_string(), a);
+            }
+        } else {
+            self.down.retain(|b| b != name);
+            if let Some(a) = self.held.remove(name) {
+                self.fire(&a, false);
+            }
+        }
+    }
+
+    fn pad_cfg(&self, pad: usize) -> config::Pad {
+        if pad == 0 { self.cfg.pads.left.clone() } else { self.cfg.pads.right.clone() }
+    }
+
+    /// A haptic tick on one pad (the controller's own TICK effect).
+    fn pulse(&mut self, pad: usize, strength: f32) {
+        let f = &mut self.fingers[pad];
+        if f.last_pulse.is_some_and(|t| t.elapsed() < Duration::from_millis(14)) {
+            return;
+        }
+        f.last_pulse = Some(Instant::now());
+        self.effect(pad, HAPTIC_TICK, strength);
+    }
+
+    /// Send a pad haptic effect: report 0x82 [side 0=L 1=R, effect, gain dB].
+    /// Strength 0-1 maps to gain (1 = 0 dB, 0.5 = -6 dB); falls back to rumble without hidraw.
+    fn effect(&mut self, pad: usize, kind: u8, strength: f32) {
+        if strength <= 0.0 || self.pad.is_null() {
+            return;
+        }
+        let db = (20.0 * strength.min(2.0).log10()).clamp(-40.0, 6.0) as i8;
+        if let Some(h) = &mut self.hid {
+            if h.write(&[0x82, pad as u8, kind, db as u8]).is_ok() {
+                return;
+            }
+        }
+        let v = (strength.min(1.0) * 65535.0) as u16;
+        let ms = if kind == HAPTIC_CLICK { 25 } else { 10 };
+        unsafe { SDL_RumbleGamepad(self.pad, if pad == 0 { v } else { 0 }, if pad == 1 { v } else { 0 }, ms) };
+    }
+
+    fn haptic_travel(&mut self, pad: usize, amount: f32, step: f32, strength: f32) {
+        let f = &mut self.fingers[pad];
+        f.travel += amount;
+        if f.travel >= step {
+            f.travel %= step;
+            self.pulse(pad, strength);
+        }
+    }
+
+    /// Tap-to-click: the pad's press action, down and up, with a light click.
+    fn tap(&mut self, pad: usize) {
+        let name = if pad == 0 { "lpad" } else { "rpad" };
+        let Some(a) = self.actions.get(name).cloned() else { return };
+        self.effect(pad, HAPTIC_CLICK, self.cfg.general.click_haptics * 0.5);
+        self.fire(&a, true);
+        self.out.flush();
+        self.fire(&a, false);
+    }
+
+    fn touch(&mut self, pad: usize, down: bool, x: f32, y: f32, t: u64) {
+        let p = self.pad_cfg(pad);
+        let paused = self.paused();
+        let f = &mut self.fingers[pad];
+        if !down {
+            let tap = p.tap
+                && !f.pushed
+                && f.wander < 0.04
+                && f.landed.is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+            f.down = false;
+            // Flicked off the pad: keep rolling.
+            // Mouse velocity is px/s; scroll velocity is notches/s.
+            let min = if p.mode == "scroll" { 3.0 } else { 250.0 };
+            f.coast = !tap && p.mode != "none" && p.inertia && (f.vx * f.vx + f.vy * f.vy).sqrt() > min;
+            if tap && !paused {
+                self.tap(pad);
+            }
+            return;
+        }
+        if !f.down {
+            // First contact: no jump, and a touch stops any roll.
+            *f = Finger { down: true, x, y, fx: x, fy: y, t, last_pulse: f.last_pulse, freeze: f.freeze, landed: Some(Instant::now()), sx: x, sy: y, ..Default::default() };
+            return;
+        }
+        let dt = ((t.saturating_sub(f.t)) as f32 / 1e9).clamp(0.0005, 0.05);
+        f.t = t;
+        f.x = x;
+        f.y = y;
+        f.wander = f.wander.max(((x - f.sx).powi(2) + (y - f.sy).powi(2)).sqrt());
+        // One-euro filter: heavy smoothing when slow (kills jitter), little lag when fast.
+        let ad = alpha(dt, 1.0);
+        f.dx += ad * ((x - f.fx) / dt - f.dx);
+        f.dy += ad * ((y - f.fy) / dt - f.dy);
+        let speed = (f.dx * f.dx + f.dy * f.dy).sqrt();
+        let s = p.smoothing.clamp(0.0, 1.0);
+        let a = if s <= 0.0 { 1.0 } else { alpha(dt, (30.0 * (1.0 - s) + 1.5 * s) + 6.0 * speed) };
+        let (mx, my) = (a * (x - f.fx), a * (y - f.fy));
+        f.fx += mx;
+        f.fy += my;
+        if paused || f.freeze.is_some_and(|t| Instant::now() < t) {
+            f.vx = 0.0;
+            f.vy = 0.0;
+            return;
+        }
+        match p.mode.as_str() {
+            "mouse" => {
+                // ~1400 px across the pad at sensitivity 1; faster swipes go further.
+                let gain = 1400.0 * p.sensitivity * (1.0 + p.accel * speed.min(3.0));
+                let (px, py) = (mx * gain, my * gain);
+                let k = alpha(dt, 8.0);
+                f.vx += k * (px / dt - f.vx);
+                f.vy += k * (py / dt - f.vy);
+                self.out.motion(px, py);
+                self.haptic_travel(pad, (px * px + py * py).sqrt(), p.haptic_step.max(5.0), p.haptics);
+            }
+            "scroll" => {
+                // ~12 notches per full swipe.
+                let k = 12.0 * p.sensitivity * if p.natural { 1.0 } else { -1.0 };
+                let (nx, ny) = (-mx * k, my * k);
+                let a = alpha(dt, 8.0);
+                f.vx += a * (nx / dt - f.vx);
+                f.vy += a * (ny / dt - f.vy);
+                self.out.scroll(nx, ny);
+                self.haptic_travel(pad, (mx * mx + my * my).sqrt() * k.abs(), 1.0, p.haptics);
+            }
+            _ => {}
+        }
+    }
+
+    fn axis(&self, a: SDL_GamepadAxis) -> f32 {
+        unsafe { SDL_GetGamepadAxis(self.pad, a) as f32 / 32767.0 }
+    }
+
+    fn set_arrows(&mut self, want: [bool; 4]) {
+        use evdev::KeyCode as K;
+        let keys = [K::KEY_UP, K::KEY_DOWN, K::KEY_LEFT, K::KEY_RIGHT];
+        for i in 0..4 {
+            if want[i] != self.arrows[i] {
+                self.out.key(keys[i], want[i]);
+            }
+        }
+        self.arrows = want;
+    }
+
+    /// Sticks and triggers. Returns true while something needs continuous ticking.
+    fn tick(&mut self, dt: f32) -> bool {
+        if self.pad.is_null() {
+            return false;
+        }
+        // Triggers as buttons (edge-detected).
+        let th = self.cfg.general.trigger_threshold;
+        for (name, ax) in [(LT, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), (RT, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)] {
+            let pressed = self.axis(ax) > th;
+            if pressed != self.down.iter().any(|b| b == name) {
+                self.button(name, pressed);
+            }
+        }
+        if self.paused() {
+            return false;
+        }
+        let mut active = false;
+        // Trackball roll after a flick.
+        for pad in 0..2 {
+            if !self.fingers[pad].coast {
+                continue;
+            }
+            let p = self.pad_cfg(pad);
+            let f = &mut self.fingers[pad];
+            let (px, py) = (f.vx * dt, f.vy * dt);
+            let decay = (-p.friction.max(0.1) * dt).exp();
+            f.vx *= decay;
+            f.vy *= decay;
+            let scroll = p.mode == "scroll";
+            if (f.vx * f.vx + f.vy * f.vy).sqrt() < if scroll { 0.6 } else { 40.0 } {
+                f.coast = false;
+            }
+            if scroll {
+                self.out.scroll(px, py);
+                self.haptic_travel(pad, (px * px + py * py).sqrt(), 1.0, p.haptics * 0.7);
+            } else {
+                self.out.motion(px, py);
+                self.haptic_travel(pad, (px * px + py * py).sqrt(), p.haptic_step.max(5.0), p.haptics * 0.7);
+            }
+            active = true;
+        }
+        let mut arrows = [false; 4];
+        for (stick, x, y) in [
+            (self.cfg.sticks.left.clone(), SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY),
+            (self.cfg.sticks.right.clone(), SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY),
+        ] {
+            let (sx, sy) = (self.axis(x), self.axis(y));
+            let mag = (sx * sx + sy * sy).sqrt();
+            if mag < stick.deadzone || stick.mode == "none" {
+                continue;
+            }
+            // Rescale past the deadzone, squared for fine control near centre.
+            let m = ((mag - stick.deadzone) / (1.0 - stick.deadzone)).min(1.0);
+            // Gentle curve: fine near centre, but quick to get going.
+            let c = m.powf(1.5);
+            let (ux, uy) = (sx / mag * c, sy / mag * c);
+            match stick.mode.as_str() {
+                "scroll" => {
+                    self.out.scroll(ux * 30.0 * stick.speed * dt, -uy * 30.0 * stick.speed * dt);
+                    active = true;
+                }
+                "mouse" => {
+                    self.out.motion(ux * 1600.0 * stick.speed * dt, uy * 1600.0 * stick.speed * dt);
+                    active = true;
+                }
+                "arrows" => {
+                    arrows = [arrows[0] || sy < -0.5, arrows[1] || sy > 0.5, arrows[2] || sx < -0.5, arrows[3] || sx > 0.5];
+                }
+                _ => {}
+            }
+        }
+        self.set_arrows(arrows);
+        active
+    }
+
+    fn open(&mut self, id: SDL_JoystickID) {
+        if !self.pad.is_null() {
+            return;
+        }
+        let g = unsafe { SDL_OpenGamepad(id) };
+        if g.is_null() {
+            return;
+        }
+        self.pad = g;
+        self.pad_id = id;
+        self.hid = unsafe {
+            let p = SDL_GetGamepadPath(g);
+            if p.is_null() { None } else {
+                let path = CStr::from_ptr(p).to_string_lossy().into_owned();
+                std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()
+            }
+        };
+        self.name = unsafe {
+            let n = SDL_GetGamepadName(g);
+            if n.is_null() { "Gamepad".into() } else { CStr::from_ptr(n).to_string_lossy().into_owned() }
+        };
+        eprintln!("deskpad: connected {}", self.name);
+    }
+
+    fn close(&mut self, id: SDL_JoystickID) {
+        if self.pad.is_null() || self.pad_id != id {
+            return;
+        }
+        self.release_all();
+        self.down.clear();
+        self.fingers = Default::default();
+        self.hid = None;
+        unsafe { SDL_CloseGamepad(self.pad) };
+        self.pad = std::ptr::null_mut();
+        eprintln!("deskpad: disconnected");
+        // Another controller may be plugged in.
+        unsafe {
+            let mut n = 0;
+            let ids = SDL_GetGamepads(&mut n);
+            if !ids.is_null() {
+                for i in 0..n as usize {
+                    if *ids.add(i) != id {
+                        self.open(*ids.add(i));
+                        break;
+                    }
+                }
+                SDL_free(ids as *mut _);
+            }
+        }
+    }
+
+    fn status(&self) -> String {
+        let battery = if self.pad.is_null() {
+            -1
+        } else {
+            let mut pct = -1;
+            unsafe { SDL_GetGamepadPowerInfo(self.pad, &mut pct) };
+            pct
+        };
+        let ax = |a| if self.pad.is_null() { 0.0 } else { self.axis(a) };
+        serde_json::json!({
+            "connected": !self.pad.is_null(),
+            "name": self.name,
+            "battery": battery,
+            "paused": self.paused(),
+            "pause_reason": if self.manual_pause { Some("manual") } else if self.game_pause { Some("game") } else { None },
+            "error": self.error,
+            "config": config::path(),
+            "down": self.down,
+            "axes": {
+                "lx": ax(SDL_GAMEPAD_AXIS_LEFTX), "ly": ax(SDL_GAMEPAD_AXIS_LEFTY),
+                "rx": ax(SDL_GAMEPAD_AXIS_RIGHTX), "ry": ax(SDL_GAMEPAD_AXIS_RIGHTY),
+                "lt": ax(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), "rt": ax(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),
+            },
+            "pads": self.fingers.iter().map(|f| serde_json::json!({"down": f.down, "x": f.x, "y": f.y})).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+}
+
+/// A Steam game is running if Steam's launch wrapper ("reaper ... SteamLaunch") exists.
+fn steam_game_running() -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let comm = std::fs::read(e.path().join("comm")).unwrap_or_default();
+        if comm.starts_with(b"reaper") {
+            let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            if cmd.windows(11).any(|w| w == b"SteamLaunch") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn main() {
+    // Child processes from cmd: actions are reaped automatically.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    unsafe {
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
+        if !SDL_Init(SDL_INIT_GAMEPAD) {
+            eprintln!("deskpad: SDL_Init failed: {}", CStr::from_ptr(SDL_GetError()).to_string_lossy());
+            std::process::exit(1);
+        }
+    }
+    let out = match out::Out::new() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("deskpad: can't create uinput devices ({e}); is /dev/uinput writable (input group)?");
+            std::process::exit(1);
+        }
+    };
+    let mut app = App {
+        cfg: Config::default(),
+        actions: HashMap::new(),
+        error: None,
+        cfg_mtime: None,
+        out,
+        pad: std::ptr::null_mut(),
+        pad_id: SDL_JoystickID(0),
+        hid: None,
+        name: String::new(),
+        held: HashMap::new(),
+        down: vec![],
+        fingers: Default::default(),
+        manual_pause: false,
+        game_pause: false,
+        arrows: [false; 4],
+    };
+    app.reload();
+
+    let sock = runtime_dir().join("deskpad.sock");
+    if UnixStream::connect(&sock).is_ok() {
+        eprintln!("deskpad: already running");
+        std::process::exit(0);
+    }
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).expect("bind socket");
+    listener.set_nonblocking(true).unwrap();
+    let mut clients: Vec<Client> = vec![];
+
+    let mut last = Instant::now();
+    let mut last_house = Instant::now() - Duration::from_secs(10);
+    let mut last_status = Instant::now();
+    let mut active = false;
+    let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
+    loop {
+        let timeout = if active { 8 } else if !clients.is_empty() { 33 } else { 1000 };
+        let mut got = unsafe { SDL_WaitEventTimeout(&mut ev, timeout) };
+        while got {
+            let t = unsafe { ev.r#type };
+            unsafe {
+                if t == SDL_EVENT_QUIT.0 {
+                    app.release_all();
+                    let _ = std::fs::remove_file(&sock);
+                    return;
+                } else if t == SDL_EVENT_GAMEPAD_ADDED.0 {
+                    app.open(ev.gdevice.which);
+                } else if t == SDL_EVENT_GAMEPAD_REMOVED.0 {
+                    app.close(ev.gdevice.which);
+                } else if (t == SDL_EVENT_GAMEPAD_BUTTON_DOWN.0 || t == SDL_EVENT_GAMEPAD_BUTTON_UP.0) && ev.gbutton.which == app.pad_id {
+                    if let Some(name) = BUTTONS.get(ev.gbutton.button as usize) {
+                        app.button(name, ev.gbutton.down);
+                    }
+                } else if (t == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN.0 || t == SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION.0 || t == SDL_EVENT_GAMEPAD_TOUCHPAD_UP.0)
+                    && ev.gtouchpad.which == app.pad_id
+                    && ev.gtouchpad.finger == 0
+                    && (0..2).contains(&ev.gtouchpad.touchpad)
+                {
+                    let tp = ev.gtouchpad;
+                    if std::env::var_os("DESKPAD_DEBUG").is_some() { eprintln!("pad {} p={:.3}", tp.touchpad, tp.pressure); }
+                    app.touch(tp.touchpad as usize, t != SDL_EVENT_GAMEPAD_TOUCHPAD_UP.0, tp.x, tp.y, tp.timestamp);
+                }
+            }
+            got = unsafe { SDL_PollEvent(&mut ev) };
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f32().min(0.02);
+        last = now;
+        active = app.tick(dt);
+        app.out.flush();
+
+        // Housekeeping: config changes and Steam games, every 2 s.
+        if now.duration_since(last_house) > Duration::from_secs(2) {
+            last_house = now;
+            let m = std::fs::metadata(config::path()).and_then(|m| m.modified()).ok();
+            if m != app.cfg_mtime {
+                app.reload();
+                eprintln!("deskpad: config reloaded");
+            }
+            let g = app.cfg.general.pause_in_games && steam_game_running();
+            if g != app.game_pause {
+                app.game_pause = g;
+                if g {
+                    app.release_all();
+                }
+                eprintln!("deskpad: {}", if g { "paused (Steam game)" } else { "resumed" });
+            }
+        }
+
+        // Status socket: UI clients get live state ~30x/s and can send commands.
+        while let Ok((s, _)) = listener.accept() {
+            let _ = s.set_nonblocking(true);
+            if let Ok(r) = s.try_clone() {
+                clients.push(Client { stream: s, reader: BufReader::new(r) });
+            }
+        }
+        if !clients.is_empty() && now.duration_since(last_status) > Duration::from_millis(30) {
+            last_status = now;
+            let mut cmds = vec![];
+            for c in &mut clients {
+                let mut line = String::new();
+                while c.reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                    cmds.push(line.trim().to_string());
+                    line.clear();
+                }
+            }
+            for c in cmds {
+                match c.as_str() {
+                    "pause" => app.set_paused(true),
+                    "resume" => app.set_paused(false),
+                    "toggle" => app.set_paused(!app.manual_pause),
+                    "reload" => app.reload(),
+                    _ => {}
+                }
+            }
+            let line = app.status() + "\n";
+            clients.retain_mut(|c| match c.stream.write(line.as_bytes()) {
+                Ok(_) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+            });
+        }
+    }
+}

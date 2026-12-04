@@ -1,0 +1,12 @@
+[Unit]
+Description=deskpad: Steam Controller as desktop mouse/keyboard
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/deskpad
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
