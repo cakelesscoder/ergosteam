@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "react";
 import { Controller } from "./Controller";
 
@@ -55,6 +56,15 @@ export function App() {
   const [saved, setSaved] = useState<"idle" | "saving" | "saved">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const prevDown = useRef<string[]>([]);
+  /** A change still waiting for its debounced save (written at once if the window closes). */
+  const pending = useRef<Config | null>(null);
+
+  useEffect(() => {
+    const un = getCurrentWindow().onCloseRequested(async () => {
+      if (pending.current) await invoke("save_config", { value: pending.current }).catch(() => {});
+    });
+    return () => void un.then((f) => f());
+  }, []);
 
   useEffect(() => {
     invoke<Config>("get_config").then(setCfg).catch((e) => setErr(String(e)));
@@ -78,8 +88,10 @@ export function App() {
     fn(next);
     setCfg(next);
     setSaved("saving");
+    pending.current = next;
     clearTimeout(timer.current);
     timer.current = setTimeout(() => {
+      pending.current = null;
       invoke("save_config", { value: next })
         .then(() => setSaved("saved"))
         .catch((e) => setErr(String(e)));
