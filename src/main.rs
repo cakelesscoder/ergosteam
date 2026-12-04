@@ -498,6 +498,26 @@ fn steam_game_running() -> bool {
     false
 }
 
+/// Valve (28DE) hidraw nodes this process doesn't have open, identified by sysfs path
+/// (which changes every time the receiver re-enumerates, unlike the hidrawN name).
+fn unheld_valve_hidraw() -> Vec<String> {
+    let held: Vec<String> = std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).map(|p| p.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    let Ok(dir) = std::fs::read_dir("/sys/class/hidraw") else { return vec![] };
+    let mut v: Vec<String> = dir
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let valve = std::fs::read_to_string(e.path().join("device/uevent")).map(|u| u.contains("000028DE")).unwrap_or(false);
+            valve && !held.iter().any(|h| h == &format!("/dev/{name}"))
+        })
+        .filter_map(|e| std::fs::canonicalize(e.path()).ok().map(|p| p.to_string_lossy().into_owned()))
+        .collect();
+    v.sort();
+    v
+}
+
 fn main() {
     // Child processes from cmd: actions are reaped automatically.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
@@ -546,6 +566,8 @@ fn main() {
 
     let mut last = Instant::now();
     let mut last_house = Instant::now() - Duration::from_secs(10);
+    let mut last_rescan = Instant::now();
+    let mut rescanned_for: Vec<String> = vec![];
     let mut last_status = Instant::now();
     let mut active = false;
     let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
@@ -600,6 +622,22 @@ fn main() {
                     app.release_all();
                 }
                 eprintln!("ergosteam: {}", if g { "paused (Steam game)" } else { "resumed" });
+            }
+            // SDL can miss a hidraw node when the receiver re-enumerates (it tries to open
+            // it before udev grants access, and never retries). If we're disconnected and a
+            // Valve hidraw node exists that we don't hold, re-init the gamepad subsystem.
+            // Only once per distinct set, since some receiver interfaces are never opened.
+            if app.pad.is_null() && now.duration_since(last_rescan) > Duration::from_secs(5) {
+                let unheld = unheld_valve_hidraw();
+                if !unheld.is_empty() && unheld != rescanned_for {
+                    last_rescan = now;
+                    rescanned_for = unheld;
+                eprintln!("ergosteam: rescanning for controller");
+                unsafe {
+                    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+                    SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+                    }
+                }
             }
         }
 
