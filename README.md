@@ -25,6 +25,8 @@ see them as real hardware.
   acceleration curve.
 - Trackball roll after a flick on the cursor pad, and glide after a flick on the scroll pad. Each
   pad has its own slow-down setting.
+- Edge push: while dragging (a mouse button held), a finger resting at the edge of the cursor pad
+  keeps the cursor moving that way, so windows can be dragged across screens.
 - Pressing a pad or tapping it gives a click (any action). The cursor is held still briefly around
   each press so the press doesn't nudge it.
 - Native pad haptics: the controller's own CLICK effect on press and release, and TICK effects as
@@ -50,7 +52,10 @@ be:
 045e:028e, laid out like the kernel's xpad driver). Browser games (Gamepad API), Wine/Proton and
 SDL games see a standard XInput controller, and Steam doesn't need to be running. The mouse and
 keyboard mapping is off until you switch back. Switch with Steam + View (configurable chord),
-`ergosteam mode toggle`, the settings app, or the Noctalia bar widget in `noctalia/`. A
+`ergosteam mode toggle`, the settings app, or the Noctalia bar widget in `noctalia/`. It also
+switches on by itself while a listed Windows program runs under Wine/Proton outside Steam
+(`general.xbox_apps`, default `["darner.exe"]`; only listed programs count, since plenty of Wine
+apps aren't games) and back when it exits, unless you switched by hand in between. A
 Steam game or a pause sends a neutral pad state. Rumble isn't passed through. The pad unplugs
 when you go back to desktop mode.
 

@@ -17,10 +17,10 @@ export interface Status {
   pads: { down: boolean; x: number; y: number }[];
 }
 
-interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean }
+interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean; edge_motion: number }
 interface Stick { mode: string; speed: number; deadzone: number }
 interface Config {
-  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; trigger_threshold: number; click_haptics: number };
+  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number };
   pads: { left: Pad; right: Pad };
   sticks: { left: Stick; right: Stick };
   buttons: Record<string, string>;
@@ -153,6 +153,11 @@ export function App() {
                 </div>
               ))}
               <h2>General</h2>
+              <div className="row">
+                <span className="name">Xbox mode while running</span>
+                <input className="text" value={(cfg.general.xbox_apps ?? []).join(", ")} placeholder="darner.exe, game.exe" title="Windows programs (Wine/Proton, outside Steam) that switch to Xbox mode while they run"
+                  onChange={(e) => update((c) => void (c.general.xbox_apps = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)))} />
+              </div>
               <Toggle label="Pause while a Steam game runs" value={cfg.general.pause_in_games} onChange={(v) => update((c) => void (c.general.pause_in_games = v))} />
               <Slider label="Pad press clonk" min={0} max={1.5} step={0.05} value={cfg.general.click_haptics} fmt={(v) => (v ? `${Math.round(v * 100)}%` : "Off")} onChange={(v) => update((c) => void (c.general.click_haptics = v))} />
               <Slider label="Trigger click point" min={0.05} max={0.95} step={0.05} value={cfg.general.trigger_threshold} fmt={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update((c) => void (c.general.trigger_threshold = v))} />
@@ -220,6 +225,7 @@ function PadEditor({ p, set }: { p: Pad; set: (fn: (p: Pad) => void) => void }) 
       {p.mode !== "none" && <Toggle label={p.mode === "mouse" ? "Trackball roll after a flick" : "Keep gliding after a flick"} value={p.inertia} onChange={(v) => set((x) => void (x.inertia = v))} />}
       {p.mode !== "none" && p.inertia && <Slider label="Slow-down" min={0.5} max={15} step={0.5} value={p.friction} fmt={(v) => v.toFixed(1)} onChange={(v) => set((x) => void (x.friction = v))} />}
       {p.mode === "scroll" && <Toggle label="Natural scrolling" value={p.natural} onChange={(v) => set((x) => void (x.natural = v))} />}
+      {p.mode === "mouse" && <Slider label="Edge push while dragging" min={0} max={3} step={0.1} value={p.edge_motion ?? 1} fmt={(v) => (v ? `${v.toFixed(1)}×` : "Off")} onChange={(v) => set((x) => void (x.edge_motion = v))} />}
       <Toggle label="Tap to click" value={p.tap} onChange={(v) => set((x) => void (x.tap = v))} />
       <Slider label="Haptic ticks" min={0} max={1.5} step={0.05} value={p.haptics} fmt={(v) => (v ? `${Math.round(v * 100)}%` : "Off")} onChange={(v) => set((x) => void (x.haptics = v))} />
       {p.mode === "mouse" && p.haptics > 0 && <Slider label="Tick spacing" min={10} max={200} step={5} value={p.haptic_step} fmt={(v) => `${v} px`} onChange={(v) => set((x) => void (x.haptic_step = v))} />}

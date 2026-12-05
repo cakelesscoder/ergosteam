@@ -33,6 +33,10 @@ pub struct General {
     pub toggle: Vec<String>,
     /// Holding all of these switches between desktop mode and Xbox mode (virtual Xbox 360 pad).
     pub xbox: Vec<String>,
+    /// Switch to Xbox mode while one of these Windows programs runs (Wine/Proton, outside
+    /// Steam), and back afterwards. File names, case-insensitive. Only listed programs count:
+    /// other Wine apps aren't games.
+    pub xbox_apps: Vec<String>,
     pub trigger_threshold: f32,
     /// Strength 0-1 of the haptic "clonk" when a trackpad is pressed (0 = off).
     pub click_haptics: f32,
@@ -66,6 +70,9 @@ pub struct Pad {
     pub haptic_step: f32,
     /// A quick tap (no push) does what pressing the pad does.
     pub tap: bool,
+    /// While dragging (a mouse button held), a finger at the pad's edge keeps the cursor
+    /// moving that way. Speed multiplier, 0 = off.
+    pub edge_motion: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -79,12 +86,12 @@ pub struct Stick {
 
 impl Default for General {
     fn default() -> Self {
-        Self { pause_in_games: true, toggle: vec!["steam".into(), "menu".into()], xbox: vec!["steam".into(), "view".into()], trigger_threshold: 0.4, click_haptics: 1.0 }
+        Self { pause_in_games: true, toggle: vec!["steam".into(), "menu".into()], xbox: vec!["steam".into(), "view".into()], xbox_apps: vec!["darner.exe".into()], trigger_threshold: 0.4, click_haptics: 1.0 }
     }
 }
 impl Default for Pad {
     fn default() -> Self {
-        Self { mode: "none".into(), sensitivity: 1.0, accel: 0.6, natural: true, smoothing: 0.5, inertia: true, friction: 5.0, haptics: 0.5, haptic_step: 60.0, tap: true }
+        Self { mode: "none".into(), sensitivity: 1.0, accel: 0.6, natural: true, smoothing: 0.5, inertia: true, friction: 5.0, haptics: 0.5, haptic_step: 60.0, tap: true, edge_motion: 1.0 }
     }
 }
 impl Default for Stick {

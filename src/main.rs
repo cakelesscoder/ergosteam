@@ -78,6 +78,9 @@ struct App {
     arrows: [bool; 4],
     /// Xbox mode: the controller drives a virtual Xbox 360 pad instead of the mouse/keyboard.
     xpad: Option<out::Xpad>,
+    /// Xbox mode was switched on automatically for a Wine game (so it switches back after).
+    auto_xbox: bool,
+    wine_game: bool,
 }
 
 fn runtime_dir() -> PathBuf {
@@ -226,6 +229,7 @@ impl App {
             if !chord.is_empty() && chord.iter().any(|c| c == name) && chord.iter().all(|c| self.down.contains(c)) {
                 let on = self.xpad.is_none();
                 self.set_xbox(on);
+                self.auto_xbox = false;
                 return;
             }
             // Toggle chord: completes on this press, which then does nothing else.
@@ -409,6 +413,30 @@ impl App {
             return false;
         }
         let mut active = false;
+        // Edge motion: while dragging, a finger parked at the pad's edge keeps the cursor going
+        // that way (faster the closer to the rim), so windows can be dragged across screens.
+        if self.held.values().any(|a| matches!(a, Action::Click(_))) {
+            for pad in 0..2 {
+                let p = self.pad_cfg(pad);
+                let f = self.fingers[pad];
+                if !f.down || p.mode != "mouse" || p.edge_motion <= 0.0 {
+                    continue;
+                }
+                let (dx, dy) = (f.x - 0.5, f.y - 0.5);
+                const ZONE: f32 = 0.42;
+                let edge = dx.abs().max(dy.abs());
+                if edge <= ZONE {
+                    continue;
+                }
+                let depth = ((edge - ZONE) / (0.5 - ZONE)).min(1.0);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+                let v = 1500.0 * p.edge_motion * (0.4 + 0.6 * depth) * dt;
+                let (mx, my) = (dx / len * v, dy / len * v);
+                self.out.motion(mx, my);
+                self.haptic_travel(pad, v, p.haptic_step.max(5.0), p.haptics * 0.5);
+                active = true;
+            }
+        }
         // Trackball roll after a flick.
         for pad in 0..2 {
             if !self.fingers[pad].coast {
@@ -554,23 +582,30 @@ impl App {
     }
 }
 
-/// A Steam game is running if Steam's launch wrapper ("reaper ... SteamLaunch") exists.
-fn steam_game_running() -> bool {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+/// (Steam game running, a listed Wine program running).
+/// Steam game: Steam's launch wrapper ("reaper ... SteamLaunch") exists.
+/// Wine program: argv[0] is a Windows path (`Z:\...\darner.exe`) whose file name is in `apps`.
+/// Only listed programs count: plenty of Wine apps aren't games.
+fn games_running(apps: &[String]) -> (bool, bool) {
+    let (mut steam, mut wine) = (false, false);
+    let Ok(dir) = std::fs::read_dir("/proc") else { return (false, false) };
     for e in dir.flatten() {
         let name = e.file_name();
         if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
             continue;
         }
-        let comm = std::fs::read(e.path().join("comm")).unwrap_or_default();
-        if comm.starts_with(b"reaper") {
-            let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+        let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+        let arg0 = cmd.split(|b| *b == 0).next().unwrap_or_default().to_ascii_lowercase();
+        if arg0.ends_with(b"reaper") || arg0.ends_with(b"/reaper") {
             if cmd.windows(11).any(|w| w == b"SteamLaunch") {
-                return true;
+                steam = true;
             }
+        } else if !wine && arg0.len() > 3 && arg0[1] == b':' && arg0[2] == b'\\' {
+            let file = arg0.rsplit(|b| *b == b'\\').next().unwrap_or_default();
+            wine = apps.iter().any(|a| a.to_ascii_lowercase().as_bytes() == file);
         }
     }
-    false
+    (steam, wine)
 }
 
 /// Valve (28DE) hidraw nodes this process doesn't have open, identified by sysfs path
@@ -668,6 +703,8 @@ fn main() {
         game_pause: false,
         arrows: [false; 4],
         xpad: None,
+        auto_xbox: false,
+        wine_game: false,
     };
     app.reload();
 
@@ -732,7 +769,21 @@ fn main() {
                 app.reload();
                 eprintln!("ergosteam: config reloaded");
             }
-            let g = app.cfg.general.pause_in_games && steam_game_running();
+            let (steam, wine) = games_running(&app.cfg.general.xbox_apps);
+            // Listed Wine game outside Steam (Steam games get Steam Input): Xbox mode while it runs.
+            let wine = wine && !steam;
+            if wine != app.wine_game {
+                app.wine_game = wine;
+                if wine && app.xpad.is_none() {
+                    app.set_xbox(true);
+                    app.auto_xbox = true;
+                    eprintln!("ergosteam: Wine game running");
+                } else if !wine && app.auto_xbox {
+                    app.set_xbox(false);
+                    app.auto_xbox = false;
+                }
+            }
+            let g = app.cfg.general.pause_in_games && steam;
             if g != app.game_pause {
                 app.game_pause = g;
                 if g {
@@ -781,9 +832,11 @@ fn main() {
                     "resume" => app.set_paused(false),
                     "toggle" => app.set_paused(!app.manual_pause),
                     "reload" => app.reload(),
-                    "xbox" => app.set_xbox(true),
-                    "desktop" => app.set_xbox(false),
-                    "mode" => app.set_xbox(app.xpad.is_none()),
+                    "xbox" | "desktop" | "mode" => {
+                        let on = match c.as_str() { "xbox" => true, "desktop" => false, _ => app.xpad.is_none() };
+                        app.set_xbox(on);
+                        app.auto_xbox = false;
+                    }
                     _ => {}
                 }
             }
