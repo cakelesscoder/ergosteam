@@ -274,7 +274,7 @@ function ActionEditor({ value, onChange }: { value: string; onChange: (v: string
 
 const CODE: Record<string, string> = {
   ControlLeft: "ctrl", ControlRight: "rightctrl", ShiftLeft: "shift", ShiftRight: "rightshift", AltLeft: "alt", AltRight: "altgr",
-  MetaLeft: "super", MetaRight: "super", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+  MetaLeft: "super", MetaRight: "super", OSLeft: "super", OSRight: "super", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
   Escape: "esc", Enter: "enter", Space: "space", Tab: "tab", Backspace: "backspace", Delete: "delete", Insert: "insert",
   Home: "home", End: "end", PageUp: "pageup", PageDown: "pagedown", Minus: "-", Equal: "=", Comma: ",", Period: ".", Slash: "/",
   BracketLeft: "leftbrace", BracketRight: "rightbrace", Semicolon: "semicolon", Quote: "apostrophe", Backquote: "grave", Backslash: "backslash",
@@ -307,7 +307,15 @@ function KeyRecorder({ value, onChange }: { value: string; onChange: (v: string)
           if (!k) return;
           if (!held.current.includes(k)) held.current.push(k);
           if (!MODS.includes(k)) {
-            const combo = [...held.current.filter((x) => MODS.includes(x)), k];
+            // Held modifiers, plus the event's own modifier state (WebKitGTK may not send a
+            // keydown for Super, or names it OSLeft).
+            const mods = held.current.filter((x) => MODS.includes(x));
+            const st = (m: string) => e.getModifierState(m);
+            for (const [on, name] of [[e.ctrlKey, "ctrl"], [e.shiftKey, "shift"], [e.altKey, "alt"], [e.metaKey || st("Meta") || st("OS") || st("Super") || st("Hyper"), "super"]] as [boolean, string][]) {
+              if (on && !mods.some((x) => x === name || x === `right${name}` || (name === "alt" && x === "altgr"))) mods.push(name);
+            }
+            const order = (x: string) => ["ctrl", "rightctrl", "super", "alt", "altgr", "shift", "rightshift"].indexOf(x);
+            const combo = [...mods.sort((a, b) => order(a) - order(b)), k];
             onChange(combo.join("+"));
             held.current = [];
             setRec(false);
