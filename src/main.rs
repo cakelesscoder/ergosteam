@@ -49,8 +49,16 @@ struct Finger {
     sy: f32,
     wander: f32,
     pushed: bool,
+    /// Resting: motion is ignored until the filtered position leaves `jitter` around (ax, ay).
+    still: bool,
+    ax: f32,
+    ay: f32,
+    /// When the finger slowed down (ns timestamp, 0 = moving); it settles after a short while.
+    slow_t: u64,
 }
 
+/// Trackpad calibration length (the first 0.7 s is settling time).
+const CALIB_SECS: f32 = 4.0;
 const HAPTIC_TICK: u8 = 1;
 const HAPTIC_CLICK: u8 = 2;
 
@@ -81,6 +89,10 @@ struct App {
     /// Xbox mode was switched on automatically for a Wine game (so it switches back after).
     auto_xbox: bool,
     wine_game: bool,
+    /// Trackpad calibration in progress: filtered resting positions per pad.
+    calib: Option<(Instant, [Vec<(f32, f32)>; 2])>,
+    /// Last calibration result: suggested deadzone per pad (None = no finger seen, -1 = it moved).
+    calib_result: Option<[Option<f32>; 2]>,
 }
 
 fn runtime_dir() -> PathBuf {
@@ -90,6 +102,30 @@ fn runtime_dir() -> PathBuf {
 impl App {
     fn paused(&self) -> bool {
         self.manual_pause || self.game_pause
+    }
+
+    /// After CALIB_SECS: per pad, the radius the resting finger stayed within (98th percentile
+    /// of distance from its mean), with a margin, becomes the suggested deadzone.
+    fn finish_calibration(&mut self) {
+        let Some((start, pts)) = &self.calib else { return };
+        if start.elapsed().as_secs_f32() < CALIB_SECS {
+            return;
+        }
+        let r = pts.clone().map(|p| {
+            if p.len() < 20 {
+                return None;
+            }
+            let n = p.len() as f32;
+            let (mx, my) = p.iter().fold((0.0, 0.0), |a, q| (a.0 + q.0 / n, a.1 + q.1 / n));
+            let mut d: Vec<f32> = p.iter().map(|q| ((q.0 - mx).powi(2) + (q.1 - my).powi(2)).sqrt()).collect();
+            d.sort_by(f32::total_cmp);
+            let r98 = d[((d.len() as f32 * 0.98) as usize).min(d.len() - 1)];
+            // A resting thumb wobbles well under 1.5% of the pad; more means it moved (-1).
+            Some(if r98 > 0.015 { -1.0 } else { (r98 * 1.5 + 0.0005).clamp(0.001, 0.025) })
+        });
+        eprintln!("ergosteam: calibration: left {:?}, right {:?}", r[0], r[1]);
+        self.calib = None;
+        self.calib_result = Some(r);
     }
 
     /// Mouse/keyboard mapping is off while paused or in Xbox mode.
@@ -329,7 +365,7 @@ impl App {
         }
         if !f.down {
             // First contact: no jump, and a touch stops any roll.
-            *f = Finger { down: true, x, y, fx: x, fy: y, t, last_pulse: f.last_pulse, freeze: f.freeze, landed: Some(Instant::now()), sx: x, sy: y, ..Default::default() };
+            *f = Finger { down: true, x, y, fx: x, fy: y, t, last_pulse: f.last_pulse, freeze: f.freeze, landed: Some(Instant::now()), sx: x, sy: y, still: true, ax: x, ay: y, ..Default::default() };
             return;
         }
         let dt = ((t.saturating_sub(f.t)) as f32 / 1e9).clamp(0.0005, 0.05);
@@ -344,9 +380,41 @@ impl App {
         let speed = (f.dx * f.dx + f.dy * f.dy).sqrt();
         let s = p.smoothing.clamp(0.0, 1.0);
         let a = if s <= 0.0 { 1.0 } else { alpha(dt, (30.0 * (1.0 - s) + 1.5 * s) + 6.0 * speed) };
-        let (mx, my) = (a * (x - f.fx), a * (y - f.fy));
+        let (mut mx, mut my) = (a * (x - f.fx), a * (y - f.fy));
         f.fx += mx;
         f.fy += my;
+        // Calibrating: record where the resting finger wanders (after it has settled), move nothing.
+        if let Some((start, pts)) = self.calib.as_mut() {
+            if start.elapsed() > Duration::from_millis(700) {
+                pts[pad].push((f.fx, f.fy));
+            }
+            return;
+        }
+        // Resting deadzone: a still finger's wobble stays inside `jitter` of where it settled.
+        // Leaving it moves only by the distance past the edge, so there's no jump.
+        if f.still {
+            let (ex, ey) = (f.fx - f.ax, f.fy - f.ay);
+            let d = (ex * ex + ey * ey).sqrt();
+            if d <= p.jitter {
+                mx = 0.0;
+                my = 0.0;
+            } else {
+                f.still = false;
+                f.slow_t = 0;
+                let k = (d - p.jitter) / d;
+                (mx, my) = (ex * k, ey * k);
+            }
+        } else if speed < 0.05 {
+            // Slow for 150 ms: settle here (slow deliberate moves keep going).
+            if f.slow_t == 0 {
+                f.slow_t = t;
+            } else if t.saturating_sub(f.slow_t) > 150_000_000 {
+                f.still = true;
+                (f.ax, f.ay) = (f.fx, f.fy);
+            }
+        } else {
+            f.slow_t = 0;
+        }
         if paused || f.freeze.is_some_and(|t| Instant::now() < t) {
             f.vx = 0.0;
             f.vy = 0.0;
@@ -576,6 +644,11 @@ impl App {
                 "rx": ax(SDL_GAMEPAD_AXIS_RIGHTX), "ry": ax(SDL_GAMEPAD_AXIS_RIGHTY),
                 "lt": ax(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), "rt": ax(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),
             },
+            "calib": match (&self.calib, &self.calib_result) {
+                (Some((start, _)), _) => serde_json::json!({"running": true, "progress": (start.elapsed().as_secs_f32() / CALIB_SECS).min(1.0)}),
+                (None, Some(r)) => serde_json::json!({"running": false, "left": r[0], "right": r[1]}),
+                _ => serde_json::Value::Null,
+            },
             "pads": self.fingers.iter().map(|f| serde_json::json!({"down": f.down, "x": f.x, "y": f.y})).collect::<Vec<_>>(),
         })
         .to_string()
@@ -705,6 +778,8 @@ fn main() {
         xpad: None,
         auto_xbox: false,
         wine_game: false,
+        calib: None,
+        calib_result: None,
     };
     app.reload();
 
@@ -756,6 +831,7 @@ fn main() {
             got = unsafe { SDL_PollEvent(&mut ev) };
         }
         let now = Instant::now();
+        app.finish_calibration();
         let dt = now.duration_since(last).as_secs_f32().min(0.02);
         last = now;
         active = app.tick(dt);
@@ -832,6 +908,15 @@ fn main() {
                     "resume" => app.set_paused(false),
                     "toggle" => app.set_paused(!app.manual_pause),
                     "reload" => app.reload(),
+                    "calibrate" => {
+                        app.release_all();
+                        app.calib = Some((Instant::now(), [vec![], vec![]]));
+                        app.calib_result = None;
+                    }
+                    "calibrate-cancel" => {
+                        app.calib = None;
+                        app.calib_result = None;
+                    }
                     "xbox" | "desktop" | "mode" => {
                         let on = match c.as_str() { "xbox" => true, "desktop" => false, _ => app.xpad.is_none() };
                         app.set_xbox(on);

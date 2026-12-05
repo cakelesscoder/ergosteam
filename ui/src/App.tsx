@@ -10,6 +10,7 @@ export interface Status {
   battery: number;
   paused: boolean;
   mode: "desktop" | "xbox";
+  calib: null | { running: true; progress: number } | { running: false; left: number | null; right: number | null };
   pause_reason: "manual" | "game" | null;
   error: string | null;
   down: string[];
@@ -17,10 +18,10 @@ export interface Status {
   pads: { down: boolean; x: number; y: number }[];
 }
 
-interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean; edge_motion: number }
+interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean; edge_motion: number; jitter: number }
 interface Stick { mode: string; speed: number; deadzone: number }
 interface Config {
-  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number };
+  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number; pads_calibrated: boolean };
   pads: { left: Pad; right: Pad };
   sticks: { left: Stick; right: Stick };
   buttons: Record<string, string>;
@@ -54,6 +55,7 @@ export function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [sel, setSel] = useState<string | null>("rpad");
   const [follow, setFollow] = useState(true);
+  const [calOpen, setCalOpen] = useState(false);
   const [saved, setSaved] = useState<"idle" | "saving" | "saved">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const prevDown = useRef<string[]>([]);
@@ -125,6 +127,15 @@ export function App() {
         )}
       </header>
       {(err || status?.error) && <div className="error glass">{err ?? status?.error}</div>}
+      {cfg && status?.connected && !cfg.general.pads_calibrated && !calOpen && (
+        <div className="notice glass">
+          <span>Calibrate the trackpads so a resting thumb doesn't jitter the cursor.</span>
+          <button className="btn accent" onClick={() => setCalOpen(true)}>Calibrate</button>
+          <button className="btn" onClick={() => update((c) => void (c.general.pads_calibrated = true))}>Not now</button>
+        </div>
+      )}
+      {calOpen && cfg && <Calibrate status={status} onClose={() => { setCalOpen(false); invoke("service_cmd", { cmd: "calibrate-cancel" }).catch(() => {}); }}
+        onApply={(l, r) => { update((c) => { if (l != null) c.pads.left.jitter = l; if (r != null) c.pads.right.jitter = r; c.general.pads_calibrated = true; }); setCalOpen(false); }} />}
       <main>
         <section className="left">
           <div className="glass card stage">
@@ -159,6 +170,10 @@ export function App() {
                   onChange={(e) => update((c) => void (c.general.xbox_apps = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)))} />
               </div>
               <Toggle label="Pause while a Steam game runs" value={cfg.general.pause_in_games} onChange={(v) => update((c) => void (c.general.pause_in_games = v))} />
+              <div className="row">
+                <span className="name">Trackpad calibration</span>
+                <button className="btn" onClick={() => setCalOpen(true)} disabled={!status?.connected}>Calibrate…</button>
+              </div>
               <Slider label="Pad press clonk" min={0} max={1.5} step={0.05} value={cfg.general.click_haptics} fmt={(v) => (v ? `${Math.round(v * 100)}%` : "Off")} onChange={(v) => update((c) => void (c.general.click_haptics = v))} />
               <Slider label="Trigger click point" min={0.05} max={0.95} step={0.05} value={cfg.general.trigger_threshold} fmt={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update((c) => void (c.general.trigger_threshold = v))} />
               <div className="row">
@@ -222,6 +237,7 @@ function PadEditor({ p, set }: { p: Pad; set: (fn: (p: Pad) => void) => void }) 
       <div className="group-title">Touch</div>
       <Seg value={p.mode} options={[["mouse", "Cursor"], ["scroll", "Scroll"], ["none", "Off"]]} onPick={(v) => set((x) => void (x.mode = v))} />
       <Slider label="Sensitivity" min={0.2} max={2.5} step={0.05} value={p.sensitivity} fmt={(v) => v.toFixed(2)} onChange={(v) => set((x) => void (x.sensitivity = v))} />
+      {p.mode !== "none" && <Slider label="Resting deadzone" min={0} max={0.03} step={0.0005} value={p.jitter ?? 0.004} fmt={(v) => (v ? `${(v * 100).toFixed(2)}%` : "Off")} onChange={(v) => set((x) => void (x.jitter = v))} />}
       <Slider label="Smoothing" min={0} max={1} step={0.05} value={p.smoothing} fmt={(v) => (v ? `${Math.round(v * 100)}%` : "Raw")} onChange={(v) => set((x) => void (x.smoothing = v))} />
       {p.mode === "mouse" && <Slider label="Acceleration" min={0} max={2} step={0.05} value={p.accel} fmt={(v) => (v ? v.toFixed(2) : "Linear")} onChange={(v) => set((x) => void (x.accel = v))} />}
       {p.mode !== "none" && <Toggle label={p.mode === "mouse" ? "Trackball roll after a flick" : "Keep gliding after a flick"} value={p.inertia} onChange={(v) => set((x) => void (x.inertia = v))} />}
@@ -310,7 +326,7 @@ function KeyRecorder({ value, onChange }: { value: string; onChange: (v: string)
             // Held modifiers, plus the event's own modifier state (WebKitGTK may not send a
             // keydown for Super, or names it OSLeft).
             const mods = held.current.filter((x) => MODS.includes(x));
-            const st = (m: string) => e.getModifierState(m);
+            const st = (m: string) => e.getModifierState(m as Parameters<typeof e.getModifierState>[0]);
             for (const [on, name] of [[e.ctrlKey, "ctrl"], [e.shiftKey, "shift"], [e.altKey, "alt"], [e.metaKey || st("Meta") || st("OS") || st("Super") || st("Hyper"), "super"]] as [boolean, string][]) {
               if (on && !mods.some((x) => x === name || x === `right${name}` || (name === "alt" && x === "altgr"))) mods.push(name);
             }
@@ -358,5 +374,48 @@ function Toggle({ label, value, onChange }: { label: string; value: boolean; onC
       <span className="name">{label}</span>
       <button className={"switch" + (value ? " on" : "")} onClick={() => onChange(!value)} />
     </label>
+  );
+}
+
+/** Rest a thumb on each pad and keep still: the service measures the wobble and suggests a deadzone per pad. */
+function Calibrate({ status, onClose, onApply }: { status: Status | null; onClose: () => void; onApply: (l: number | null, r: number | null) => void }) {
+  const c = status?.calib ?? null;
+  const [started, setStarted] = useState(false);
+  const start = () => { setStarted(true); invoke("service_cmd", { cmd: "calibrate" }).catch(() => {}); };
+  const ok = (v: number | null) => v != null && v >= 0;
+  const fmt = (v: number | null) => (v == null ? "no touch seen, unchanged" : v < 0 ? "thumb moved, try again" : `${(v * 100).toFixed(2)}% of the pad`);
+  const pads = status?.pads ?? [];
+  return (
+    <div className="modal-back">
+      <div className="modal glass card">
+        <h2>Calibrate trackpads</h2>
+        {!started || !c ? (
+          <>
+            <p>Rest a thumb lightly on <b>each</b> trackpad, the way you hold it while not moving, and keep still. It takes 4 seconds.</p>
+            <p className="muted">Touching: left {pads[0]?.down ? "yes" : "no"} · right {pads[1]?.down ? "yes" : "no"}</p>
+            <div className="actions">
+              <button className="btn" onClick={onClose}>Cancel</button>
+              <button className="btn accent" onClick={start} disabled={!status?.connected || (started && !c)}>{started ? "Starting…" : "Start"}</button>
+            </div>
+          </>
+        ) : c.running ? (
+          <>
+            <p>Keep still…</p>
+            <div className="progress"><div style={{ width: `${Math.round(c.progress * 100)}%` }} /></div>
+          </>
+        ) : (
+          <>
+            <p>Resting deadzone:</p>
+            <div className="row"><span className="name">Left pad</span><span className="val">{fmt(c.left)}</span></div>
+            <div className="row"><span className="name">Right pad</span><span className="val">{fmt(c.right)}</span></div>
+            <div className="actions">
+              <button className="btn" onClick={onClose}>Cancel</button>
+              <button className="btn" onClick={start}>Again</button>
+              <button className="btn accent" onClick={() => onApply(ok(c.left) ? c.left : null, ok(c.right) ? c.right : null)} disabled={!ok(c.left) && !ok(c.right)}>Apply</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
   );
 }

@@ -110,3 +110,12 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 16p
 .meter > span { position: absolute; top: 0; bottom: 0; background: var(--accent); border-radius: 3px; }
 .live-sense { display: flex; gap: 14px; font-size: 12px; padding: 0 10px; }
 .sense.on { color: var(--accent); }
+
+.notice { display: flex; align-items: center; gap: 10px; margin: 0 12px 12px; padding: 10px 14px; border-radius: 12px; }
+.notice span { flex: 1; }
+.modal-back { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: color-mix(in srgb, var(--bg) 55%, transparent); }
+.modal { width: min(460px, 90vw); }
+.modal p { margin: 8px 0; }
+.modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.progress { height: 8px; border-radius: 99px; background: var(--raised); overflow: hidden; margin: 12px 0 4px; }
+.progress > div { height: 100%; background: var(--accent); transition: width 0.1s linear; }
