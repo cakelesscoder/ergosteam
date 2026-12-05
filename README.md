@@ -5,7 +5,7 @@ trackpad cursor with the controller's own haptics, glide scrolling, and every bu
 clicks, key combos or shell commands. It's built for niri, but it works on any compositor because
 it outputs through ordinary virtual input devices.
 
-Version **0.1.0**.
+Version **0.2.0**.
 
 ## Why
 
