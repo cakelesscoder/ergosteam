@@ -192,8 +192,10 @@ function describe(a: string | undefined): string {
   if (!a || a === "none") return "—";
   const [k, ...r] = a.split(":");
   const v = r.join(":");
-  if (k === "click") return `${v[0].toUpperCase()}${v.slice(1)} click`;
-  if (k === "key") return v.split("+").map((x) => (x.length === 1 ? x.toUpperCase() : x[0].toUpperCase() + x.slice(1))).join(" + ");
+  // Half-entered actions ("key:", "click:") are normal while editing: never crash on them.
+  const cap = (x: string) => x.charAt(0).toUpperCase() + x.slice(1);
+  if (k === "click") return v ? `${cap(v)} click` : "Click (pick a button)";
+  if (k === "key") return v.split("+").filter(Boolean).map(cap).join(" + ") || "Keys (none set)";
   if (k === "scroll") return `Scroll ${v}`;
   if (k === "toggle") return "Toggle ergosteam";
   if (k === "cmd") return v.startsWith("niri msg action ") ? `niri: ${v.slice(16)}` : v;
