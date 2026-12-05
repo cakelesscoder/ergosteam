@@ -9,6 +9,7 @@ export interface Status {
   name: string;
   battery: number;
   paused: boolean;
+  mode: "desktop" | "xbox";
   pause_reason: "manual" | "game" | null;
   error: string | null;
   down: string[];
@@ -19,7 +20,7 @@ export interface Status {
 interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean }
 interface Stick { mode: string; speed: number; deadzone: number }
 interface Config {
-  general: { pause_in_games: boolean; toggle: string[]; trigger_threshold: number; click_haptics: number };
+  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; trigger_threshold: number; click_haptics: number };
   pads: { left: Pad; right: Pad };
   sticks: { left: Stick; right: Stick };
   buttons: Record<string, string>;
@@ -106,6 +107,15 @@ export function App() {
         <StatusPill status={status} />
         <div className="spacer" />
         {saved !== "idle" && <span className="muted">{saved === "saving" ? "Saving…" : "Saved · applied live"}</span>}
+        {status && (
+          <button
+            className={status.mode === "xbox" ? "btn accent" : "btn"}
+            title="Xbox mode: the controller becomes a virtual Xbox 360 pad (browsers, Wine, games); the mouse mapping is off"
+            onClick={() => invoke("service_cmd", { cmd: status.mode === "xbox" ? "desktop" : "xbox" })}
+          >
+            {status.mode === "xbox" ? "Xbox mode" : "Desktop mode"}
+          </button>
+        )}
         {status ? (
           <button className={status.paused ? "btn accent" : "btn"} onClick={() => invoke("service_cmd", { cmd: status.paused ? "resume" : "pause" })}>
             {status.paused ? "Resume" : "Pause"}
@@ -150,6 +160,10 @@ export function App() {
                 <span className="name">On/off chord</span>
                 <span className="val">{cfg.general.toggle.map((b) => NAMES[b] ?? b).join(" + ")}</span>
               </div>
+              <div className="row">
+                <span className="name">Desktop / Xbox mode chord</span>
+                <span className="val">{(cfg.general.xbox ?? []).map((b) => NAMES[b] ?? b).join(" + ") || "None"}</span>
+              </div>
             </>
           ) : (
             <p className="muted">Loading…</p>
@@ -164,6 +178,7 @@ function StatusPill({ status }: { status: Status | null }) {
   if (!status) return <span className="pill off">Service not running</span>;
   if (!status.connected) return <span className="pill off">No controller</span>;
   const bat = status.battery >= 0 ? ` · ${status.battery}%` : "";
+  if (status.mode === "xbox" && !status.paused) return <span className="pill ok">Xbox 360 pad{bat}</span>;
   if (status.paused) return <span className="pill warn">{status.pause_reason === "game" ? "Paused for a Steam game" : "Paused"}{bat}</span>;
   return <span className="pill ok">{status.name}{bat}</span>;
 }

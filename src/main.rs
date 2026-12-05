@@ -76,6 +76,8 @@ struct App {
     manual_pause: bool,
     game_pause: bool,
     arrows: [bool; 4],
+    /// Xbox mode: the controller drives a virtual Xbox 360 pad instead of the mouse/keyboard.
+    xpad: Option<out::Xpad>,
 }
 
 fn runtime_dir() -> PathBuf {
@@ -85,6 +87,58 @@ fn runtime_dir() -> PathBuf {
 impl App {
     fn paused(&self) -> bool {
         self.manual_pause || self.game_pause
+    }
+
+    /// Mouse/keyboard mapping is off while paused or in Xbox mode.
+    fn mapping_off(&self) -> bool {
+        self.paused() || self.xpad.is_some()
+    }
+
+    fn set_xbox(&mut self, on: bool) {
+        if on == self.xpad.is_some() {
+            return;
+        }
+        self.release_all();
+        if on {
+            match out::Xpad::new() {
+                Ok(x) => {
+                    self.xpad = Some(x);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(format!("can't create the virtual Xbox pad: {e}")),
+            }
+        } else {
+            // Dropping the device unplugs the virtual pad.
+            self.xpad = None;
+        }
+        eprintln!("ergosteam: {} mode", if self.xpad.is_some() { "xbox" } else { "desktop" });
+    }
+
+    /// Xbox mode: mirror the controller onto the virtual pad (neutral while paused).
+    fn feed_xpad(&mut self) {
+        let neutral = self.paused() || self.pad.is_null();
+        let Some(x) = self.xpad.as_mut() else { return };
+        if neutral {
+            x.send([false; 11], [0, 0, 0, 0, 0, 0, 0, 0]);
+            return;
+        }
+        let pad = self.pad;
+        let b = |b: SDL_GamepadButton| unsafe { SDL_GetGamepadButton(pad, b) };
+        let a = |a: SDL_GamepadAxis| unsafe { SDL_GetGamepadAxis(pad, a) } as i32;
+        let buttons = [
+            b(SDL_GAMEPAD_BUTTON_SOUTH), b(SDL_GAMEPAD_BUTTON_EAST), b(SDL_GAMEPAD_BUTTON_WEST), b(SDL_GAMEPAD_BUTTON_NORTH),
+            b(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER), b(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+            b(SDL_GAMEPAD_BUTTON_BACK), b(SDL_GAMEPAD_BUTTON_START), b(SDL_GAMEPAD_BUTTON_GUIDE),
+            b(SDL_GAMEPAD_BUTTON_LEFT_STICK), b(SDL_GAMEPAD_BUTTON_RIGHT_STICK),
+        ];
+        let hat = |neg, pos| b(pos) as i32 - b(neg) as i32;
+        let axes = [
+            a(SDL_GAMEPAD_AXIS_LEFTX), a(SDL_GAMEPAD_AXIS_LEFTY), a(SDL_GAMEPAD_AXIS_RIGHTX), a(SDL_GAMEPAD_AXIS_RIGHTY),
+            // SDL triggers are 0..32767; xpad's are 0..255.
+            a(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) * 255 / 32767, a(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) * 255 / 32767,
+            hat(SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT), hat(SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN),
+        ];
+        x.send(buttons, axes);
     }
 
     fn reload(&mut self) {
@@ -114,6 +168,9 @@ impl App {
         }
         self.set_arrows([false; 4]);
         self.out.flush();
+        if self.xpad.is_some() {
+            self.feed_xpad();
+        }
     }
 
     fn set_paused(&mut self, manual: bool) {
@@ -164,6 +221,13 @@ impl App {
             if !self.down.iter().any(|b| b == name) {
                 self.down.push(name.to_string());
             }
+            // Mode chord (desktop <-> Xbox): completes on this press, which then does nothing else.
+            let chord = &self.cfg.general.xbox;
+            if !chord.is_empty() && chord.iter().any(|c| c == name) && chord.iter().all(|c| self.down.contains(c)) {
+                let on = self.xpad.is_none();
+                self.set_xbox(on);
+                return;
+            }
             // Toggle chord: completes on this press, which then does nothing else.
             let chord = &self.cfg.general.toggle;
             if !chord.is_empty() && chord.iter().any(|c| c == name) && chord.iter().all(|c| self.down.contains(c)) {
@@ -172,7 +236,7 @@ impl App {
                 self.set_paused(m);
                 return;
             }
-            if self.paused() {
+            if self.mapping_off() {
                 return;
             }
             if !self.actions.contains_key(name) {
@@ -242,7 +306,7 @@ impl App {
 
     fn touch(&mut self, pad: usize, down: bool, x: f32, y: f32, t: u64) {
         let p = self.pad_cfg(pad);
-        let paused = self.paused();
+        let paused = self.mapping_off();
         let f = &mut self.fingers[pad];
         if !down {
             let tap = p.tap
@@ -337,6 +401,10 @@ impl App {
                 self.button(name, pressed);
             }
         }
+        if self.xpad.is_some() {
+            self.feed_xpad();
+            return false;
+        }
         if self.paused() {
             return false;
         }
@@ -403,6 +471,12 @@ impl App {
         if !self.pad.is_null() {
             return;
         }
+        // Never our own virtual Xbox pad.
+        unsafe {
+            if SDL_GetGamepadVendorForID(id) == 0x045e && SDL_GetGamepadProductVersionForID(id) == out::XPAD_VERSION {
+                return;
+            }
+        }
         let g = unsafe { SDL_OpenGamepad(id) };
         if g.is_null() {
             return;
@@ -464,6 +538,7 @@ impl App {
             "name": self.name,
             "battery": battery,
             "paused": self.paused(),
+            "mode": if self.xpad.is_some() { "xbox" } else { "desktop" },
             "pause_reason": if self.manual_pause { Some("manual") } else if self.game_pause { Some("game") } else { None },
             "error": self.error,
             "config": config::path(),
@@ -518,7 +593,48 @@ fn unheld_valve_hidraw() -> Vec<String> {
     v
 }
 
+/// `ergosteam mode [xbox|desktop|toggle]`: ask the running service, print
+/// "<connected|none>\t<xbox|desktop>".
+fn cli_mode(arg: Option<&str>) -> ! {
+    let cmd = match arg {
+        None | Some("status") => None,
+        Some("xbox") => Some("xbox"),
+        Some("desktop") => Some("desktop"),
+        Some("toggle") => Some("mode"),
+        Some(_) => {
+            eprintln!("usage: ergosteam mode [status|xbox|desktop|toggle]");
+            std::process::exit(2);
+        }
+    };
+    let Ok(mut s) = UnixStream::connect(runtime_dir().join("ergosteam.sock")) else {
+        eprintln!("ergosteam: service not running");
+        std::process::exit(1);
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    if let Some(c) = cmd {
+        let _ = writeln!(s, "{c}");
+    }
+    // The service handles commands just before it sends status, so the 2nd line reflects it.
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    for _ in 0..if cmd.is_some() { 2 } else { 1 } {
+        line.clear();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            eprintln!("ergosteam: no reply from service");
+            std::process::exit(1);
+        }
+    }
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+    let conn = if v["connected"].as_bool() == Some(true) { "connected" } else { "none" };
+    println!("{conn}\t{}", v["mode"].as_str().unwrap_or("desktop"));
+    std::process::exit(0);
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("mode") {
+        cli_mode(args.get(2).map(String::as_str));
+    }
     // Child processes from cmd: actions are reaped automatically.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
     unsafe {
@@ -551,6 +667,7 @@ fn main() {
         manual_pause: false,
         game_pause: false,
         arrows: [false; 4],
+        xpad: None,
     };
     app.reload();
 
@@ -664,6 +781,9 @@ fn main() {
                     "resume" => app.set_paused(false),
                     "toggle" => app.set_paused(!app.manual_pause),
                     "reload" => app.reload(),
+                    "xbox" => app.set_xbox(true),
+                    "desktop" => app.set_xbox(false),
+                    "mode" => app.set_xbox(app.xpad.is_none()),
                     _ => {}
                 }
             }

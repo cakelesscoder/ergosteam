@@ -31,6 +31,8 @@ pub struct General {
     pub pause_in_games: bool,
     /// Holding all of these toggles ergosteam on/off.
     pub toggle: Vec<String>,
+    /// Holding all of these switches between desktop mode and Xbox mode (virtual Xbox 360 pad).
+    pub xbox: Vec<String>,
     pub trigger_threshold: f32,
     /// Strength 0-1 of the haptic "clonk" when a trackpad is pressed (0 = off).
     pub click_haptics: f32,
@@ -77,7 +79,7 @@ pub struct Stick {
 
 impl Default for General {
     fn default() -> Self {
-        Self { pause_in_games: true, toggle: vec!["steam".into(), "menu".into()], trigger_threshold: 0.4, click_haptics: 1.0 }
+        Self { pause_in_games: true, toggle: vec!["steam".into(), "menu".into()], xbox: vec!["steam".into(), "view".into()], trigger_threshold: 0.4, click_haptics: 1.0 }
     }
 }
 impl Default for Pad {
@@ -161,6 +163,8 @@ const HEADER: &str = "# ergosteam: Steam Controller -> desktop mouse/keyboard. S
 #          ls_touch rs_touch (thumb on a stick)  lgrip rgrip (grip sensors)
 # Actions: click:left|right|middle|back|forward   key:ctrl+shift+t   cmd:<shell command>
 #          scroll:up|down|left|right   toggle (ergosteam on/off)   none
+# Xbox mode (general.xbox chord, default Steam + View): the controller becomes a virtual Xbox 360
+# pad for browsers, Wine and games; the mouse/keyboard mapping is off until you switch back.
 # Pads: mode = mouse | scroll | none     Sticks: mode = scroll | mouse | arrows | none
 
 ";

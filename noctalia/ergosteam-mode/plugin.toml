@@ -1,0 +1,14 @@
+id = "lachlan/ergosteam-mode"
+name = "ergosteam Mode"
+version = "1.0.0"
+plugin_api = 43
+author = "lachlan"
+license = "MIT"
+dependencies = []
+tags = ["input", "gaming"]
+icon = "device-gamepad-2"
+description = "Shown while ergosteam has a Steam Controller; click switches desktop mode (mouse) and Xbox mode (virtual Xbox 360 pad)."
+
+[[widget]]
+id = "toggle"
+entry = "toggle.luau"

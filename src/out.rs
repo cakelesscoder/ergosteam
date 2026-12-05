@@ -1,7 +1,67 @@
 //! Virtual mouse + keyboard (uinput): real input devices, so niri and every app see them.
+//! In Xbox mode, also a virtual Xbox 360 pad laid out like the kernel's xpad driver, so
+//! browsers (Gamepad API), Wine/Proton and SDL games see a standard XInput controller.
 
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode as R};
+use evdev::{AbsInfo, AbsoluteAxisCode as A, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode, RelativeAxisCode as R, UinputAbsSetup};
+
+/// Product version of our virtual pad, so ergosteam never opens its own pad as a controller.
+pub const XPAD_VERSION: u16 = 0xE570;
+
+/// Buttons, in xpad's codes.
+pub const PAD_BUTTONS: [KeyCode; 11] = [
+    KeyCode::BTN_SOUTH, KeyCode::BTN_EAST, KeyCode::BTN_NORTH, KeyCode::BTN_WEST, KeyCode::BTN_TL, KeyCode::BTN_TR,
+    KeyCode::BTN_SELECT, KeyCode::BTN_START, KeyCode::BTN_MODE, KeyCode::BTN_THUMBL, KeyCode::BTN_THUMBR,
+];
+/// Axes: sticks -32768..32767 (up = negative), triggers 0..255, D-pad as a hat.
+pub const PAD_AXES: [A; 8] = [A::ABS_X, A::ABS_Y, A::ABS_RX, A::ABS_RY, A::ABS_Z, A::ABS_RZ, A::ABS_HAT0X, A::ABS_HAT0Y];
+
+/// A virtual Xbox 360 pad. Only sends what changed.
+pub struct Xpad {
+    dev: VirtualDevice,
+    buttons: [bool; 11],
+    axes: [i32; 8],
+}
+
+impl Xpad {
+    pub fn new() -> std::io::Result<Xpad> {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        PAD_BUTTONS.iter().for_each(|k| keys.insert(*k));
+        let mut b = VirtualDevice::builder()?
+            .name("ergosteam Xbox 360 pad")
+            .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, XPAD_VERSION))
+            .with_keys(&keys)?;
+        for a in PAD_AXES {
+            let (min, max, fuzz, flat) = match a {
+                A::ABS_Z | A::ABS_RZ => (0, 255, 0, 0),
+                A::ABS_HAT0X | A::ABS_HAT0Y => (-1, 1, 0, 0),
+                _ => (-32768, 32767, 16, 128),
+            };
+            b = b.with_absolute_axis(&UinputAbsSetup::new(a, AbsInfo::new(0, min, max, fuzz, flat, 0)))?;
+        }
+        Ok(Xpad { dev: b.build()?, buttons: [false; 11], axes: [0; 8] })
+    }
+
+    /// Send the whole pad state; only changes go out.
+    pub fn send(&mut self, buttons: [bool; 11], axes: [i32; 8]) {
+        let mut ev = vec![];
+        for i in 0..11 {
+            if buttons[i] != self.buttons[i] {
+                ev.push(InputEvent::new(EventType::KEY.0, PAD_BUTTONS[i].code(), buttons[i] as i32));
+            }
+        }
+        for i in 0..8 {
+            if axes[i] != self.axes[i] {
+                ev.push(InputEvent::new(EventType::ABSOLUTE.0, PAD_AXES[i].0, axes[i]));
+            }
+        }
+        if !ev.is_empty() {
+            let _ = self.dev.emit(&ev);
+            self.buttons = buttons;
+            self.axes = axes;
+        }
+    }
+}
 
 pub struct Out {
     mouse: VirtualDevice,

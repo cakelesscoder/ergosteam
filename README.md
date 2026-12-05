@@ -46,6 +46,14 @@ be:
 | Scroll one notch | `scroll:up`, `down`, `left`, `right` |
 | Turn ergosteam on or off | `toggle` |
 
+**Xbox mode:** the controller becomes a virtual Xbox 360 pad (`ergosteam Xbox 360 pad`,
+045e:028e, laid out like the kernel's xpad driver). Browser games (Gamepad API), Wine/Proton and
+SDL games see a standard XInput controller, and Steam doesn't need to be running. The mouse and
+keyboard mapping is off until you switch back. Switch with Steam + View (configurable chord),
+`ergosteam mode toggle`, the settings app, or the Noctalia bar widget in `noctalia/`. A
+Steam game or a pause sends a neutral pad state. Rumble isn't passed through. The pad unplugs
+when you go back to desktop mode.
+
 **Behaviour**
 - Pauses automatically while a Steam game runs, so Steam Input takes over, and resumes afterwards.
 - Steam + Menu (configurable chord) turns it on or off by hand.
@@ -91,7 +99,9 @@ The service starts with `graphical-session.target` and restarts itself if it cra
 | Path | What |
 | --- | --- |
 | `~/.config/ergosteam/config.toml` | Mapping and tuning. Created with defaults on first run; settings added in newer versions are filled in automatically. |
-| `$XDG_RUNTIME_DIR/ergosteam.sock` | Live status (JSON lines, about 30 per second) and commands (`pause`, `resume`, `toggle`, `reload`). |
+| `$XDG_RUNTIME_DIR/ergosteam.sock` | Live status (JSON lines, about 30 per second) and commands (`pause`, `resume`, `toggle`, `reload`, `xbox`, `desktop`, `mode`). |
+| `ergosteam mode [status\|xbox\|desktop\|toggle]` | Ask the running service; prints `<connected\|none>⇥<xbox\|desktop>`. |
+| `noctalia/ergosteam-mode/` | Noctalia bar widget (copy to your local plugin source): hidden without a controller, click switches modes. |
 | `journalctl --user -u ergosteam` | Log. Unmapped buttons are logged when pressed, which helps when mapping. |
 
 Set `ERGOSTEAM_DEBUG=1` to log raw trackpad pressure.
