@@ -93,6 +93,9 @@ struct App {
     calib: Option<(Instant, [Vec<(f32, f32)>; 2])>,
     /// Last calibration result: suggested deadzone per pad (None = no finger seen, -1 = it moved).
     calib_result: Option<[Option<f32>; 2]>,
+    /// When every screen went off (None = a screen is on), and whether the pad was put to sleep since.
+    screens_off: Option<Instant>,
+    slept: bool,
 }
 
 fn runtime_dir() -> PathBuf {
@@ -620,6 +623,19 @@ impl App {
         }
     }
 
+    /// Switch the controller off (feature report 0x9F "off!", as Steam does).
+    fn power_off(&mut self) -> bool {
+        if self.pad.is_null() {
+            return false;
+        }
+        self.release_all();
+        let mut r = [0u8; 64];
+        r[..7].copy_from_slice(&[0x01, 0x9f, 0x04, b'o', b'f', b'f', b'!']);
+        let ok = unsafe { SDL_SendGamepadEffect(self.pad, r.as_ptr() as *const _, r.len() as i32) };
+        eprintln!("ergosteam: power off {}", if ok { "sent" } else { "failed" });
+        ok
+    }
+
     fn status(&self) -> String {
         let battery = if self.pad.is_null() {
             -1
@@ -681,6 +697,22 @@ fn games_running(apps: &[String]) -> (bool, bool) {
     (steam, wine)
 }
 
+/// True when no connected display is powered on (DRM DPMS; niri's power-off-monitors sets it).
+fn screens_off() -> bool {
+    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else { return false };
+    let mut any = false;
+    for e in dir.flatten() {
+        let p = e.path();
+        if std::fs::read_to_string(p.join("status")).map(|s| s.trim() == "connected").unwrap_or(false) {
+            any = true;
+            if std::fs::read_to_string(p.join("dpms")).map(|s| s.trim() == "On").unwrap_or(true) {
+                return false;
+            }
+        }
+    }
+    any
+}
+
 /// Valve (28DE) hidraw nodes this process doesn't have open, identified by sysfs path
 /// (which changes every time the receiver re-enumerates, unlike the hidrawN name).
 fn unheld_valve_hidraw() -> Vec<String> {
@@ -740,6 +772,17 @@ fn cli_mode(arg: Option<&str>) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("off") {
+        let Ok(mut s) = UnixStream::connect(runtime_dir().join("ergosteam.sock")) else {
+            eprintln!("ergosteam: service not running");
+            std::process::exit(1);
+        };
+        let _ = writeln!(s, "off");
+        // Wait for the first status line so the command is read before we hang up.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = BufReader::new(s).read_line(&mut String::new());
+        std::process::exit(0);
+    }
     if args.get(1).map(String::as_str) == Some("mode") {
         cli_mode(args.get(2).map(String::as_str));
     }
@@ -780,6 +823,8 @@ fn main() {
         wine_game: false,
         calib: None,
         calib_result: None,
+        screens_off: None,
+        slept: false,
     };
     app.reload();
 
@@ -859,6 +904,17 @@ fn main() {
                     app.auto_xbox = false;
                 }
             }
+            // Sleep: once the screens have been off `sleep_minutes`, switch the controller off.
+            if screens_off() {
+                let since = *app.screens_off.get_or_insert(now);
+                let mins = app.cfg.general.sleep_minutes;
+                if mins > 0.0 && !app.slept && !app.pad.is_null() && now.duration_since(since).as_secs_f32() > mins * 60.0 {
+                    app.slept = app.power_off();
+                }
+            } else {
+                app.screens_off = None;
+                app.slept = false;
+            }
             let g = app.cfg.general.pause_in_games && steam;
             if g != app.game_pause {
                 app.game_pause = g;
@@ -908,6 +964,9 @@ fn main() {
                     "resume" => app.set_paused(false),
                     "toggle" => app.set_paused(!app.manual_pause),
                     "reload" => app.reload(),
+                    "off" => {
+                        app.power_off();
+                    }
                     "calibrate" => {
                         app.release_all();
                         app.calib = Some((Instant::now(), [vec![], vec![]]));

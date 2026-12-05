@@ -62,6 +62,8 @@ when you go back to desktop mode.
 **Behaviour**
 - Pauses automatically while a Steam game runs, so Steam Input takes over, and resumes afterwards.
 - Steam + Menu (configurable chord) turns it on or off by hand.
+- Sleep: once every screen has been off for `general.sleep_minutes` (default 10, 0 = never;
+  slider in the settings app) the controller is switched off. `ergosteam off` does it now.
 - Settings reload live from the config file.
 - Low overhead: the event loop sleeps until input arrives and only ticks fast while a stick is
   held or something is rolling. About 8 MB of RAM.

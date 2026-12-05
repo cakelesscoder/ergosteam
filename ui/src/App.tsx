@@ -21,7 +21,7 @@ export interface Status {
 interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean; edge_motion: number; jitter: number }
 interface Stick { mode: string; speed: number; deadzone: number }
 interface Config {
-  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number; pads_calibrated: boolean };
+  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number; pads_calibrated: boolean; sleep_minutes: number };
   pads: { left: Pad; right: Pad };
   sticks: { left: Stick; right: Stick };
   buttons: Record<string, string>;
@@ -175,6 +175,7 @@ export function App() {
                 <button className="btn" onClick={() => setCalOpen(true)} disabled={!status?.connected}>Calibrate…</button>
               </div>
               <Slider label="Pad press clonk" min={0} max={1.5} step={0.05} value={cfg.general.click_haptics} fmt={(v) => (v ? `${Math.round(v * 100)}%` : "Off")} onChange={(v) => update((c) => void (c.general.click_haptics = v))} />
+              <Slider label="Sleep after screens off" min={0} max={60} step={1} value={cfg.general.sleep_minutes ?? 10} fmt={(v) => (v ? `${v} min` : "Never")} onChange={(v) => update((c) => void (c.general.sleep_minutes = v))} />
               <Slider label="Trigger click point" min={0.05} max={0.95} step={0.05} value={cfg.general.trigger_threshold} fmt={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update((c) => void (c.general.trigger_threshold = v))} />
               <div className="row">
                 <span className="name">On/off chord</span>

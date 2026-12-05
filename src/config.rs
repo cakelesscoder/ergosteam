@@ -42,6 +42,8 @@ pub struct General {
     pub click_haptics: f32,
     /// Trackpad calibration has been run (the settings app offers it until then).
     pub pads_calibrated: bool,
+    /// Turn the controller off once every screen has been off this many minutes (0 = never).
+    pub sleep_minutes: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -91,7 +93,7 @@ pub struct Stick {
 
 impl Default for General {
     fn default() -> Self {
-        Self { pause_in_games: true, toggle: vec!["steam".into(), "menu".into()], xbox: vec!["steam".into(), "view".into()], xbox_apps: vec!["darner.exe".into()], trigger_threshold: 0.4, click_haptics: 1.0, pads_calibrated: false }
+        Self { pause_in_games: true, toggle: vec!["steam".into(), "menu".into()], xbox: vec!["steam".into(), "view".into()], xbox_apps: vec!["darner.exe".into()], trigger_threshold: 0.4, click_haptics: 1.0, pads_calibrated: false, sleep_minutes: 10.0 }
     }
 }
 impl Default for Pad {
