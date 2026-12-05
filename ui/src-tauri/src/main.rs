@@ -59,6 +59,31 @@ fn read_wallpaper(path: String) -> Res<tauri::ipc::Response> {
 struct Conn(Mutex<Option<UnixStream>>);
 
 /// Send a command to the service (pause / resume / toggle / reload).
+/// While recording a key combo: grab the keyboard. On Wayland GTK then asks the compositor to
+/// inhibit its shortcuts (keyboard-shortcuts-inhibit), so Super+Enter etc. reach the recorder
+/// instead of niri.
+#[tauri::command]
+fn grab_keys(window: tauri::WebviewWindow, on: bool) -> Res<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let w = window.clone();
+        window
+            .run_on_main_thread(move || {
+                use gtk::prelude::*;
+                let Ok(gw) = w.gtk_window() else { return };
+                let Some(gdkw) = gw.window() else { return };
+                let Some(seat) = gdkw.display().default_seat() else { return };
+                if on {
+                    seat.grab(&gdkw, gtk::gdk::SeatCapabilities::KEYBOARD, false, None, None, None);
+                } else {
+                    seat.ungrab();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn service_cmd(cmd: String, conn: tauri::State<Conn>) -> Res<()> {
     let mut g = conn.0.lock().unwrap();
@@ -101,7 +126,7 @@ fn main() {
             status_thread(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_config, save_config, read_pywal, read_wallpaper, service_cmd, start_service])
+        .invoke_handler(tauri::generate_handler![get_config, save_config, read_pywal, read_wallpaper, service_cmd, start_service, grab_keys])
         .run(tauri::generate_context!())
         .expect("error while running ergosteam");
 }

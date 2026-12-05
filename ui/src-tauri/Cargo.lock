@@ -721,6 +721,7 @@ dependencies = [
 name = "ergosteam-ui"
 version = "0.2.0"
 dependencies = [
+ "gtk",
  "serde",
  "serde_json",
  "tauri",

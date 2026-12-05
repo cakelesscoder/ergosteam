@@ -283,8 +283,14 @@ const keyName = (code: string) => CODE[code] ?? (code.startsWith("Key") ? code.s
 
 /** Click, then press a key combo on your keyboard; or type it (ctrl+shift+t). */
 function KeyRecorder({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [rec, setRec] = useState(false);
+  const [rec, setRecState] = useState(false);
   const held = useRef<string[]>([]);
+  // Grab the keyboard while recording so niri's own shortcuts (Super+Enter…) are recorded, not run.
+  const setRec = (on: boolean) => {
+    setRecState(on);
+    invoke("grab_keys", { on }).catch(() => {});
+  };
+  useEffect(() => () => void invoke("grab_keys", { on: false }).catch(() => {}), []);
   return (
     <div className="keyrec">
       <input className="text" value={value} placeholder="ctrl+shift+t" onChange={(e) => onChange(e.target.value.replace(/\s/g, ""))} />
