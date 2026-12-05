@@ -119,3 +119,4 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 16p
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .progress { height: 8px; border-radius: 99px; background: var(--raised); overflow: hidden; margin: 12px 0 4px; }
 .progress > div { height: 100%; background: var(--accent); transition: width 0.1s linear; }
+.countdown { font-size: 56px; font-weight: 700; text-align: center; color: var(--accent); margin: 8px 0; }

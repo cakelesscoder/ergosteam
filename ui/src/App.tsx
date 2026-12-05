@@ -381,7 +381,20 @@ function Toggle({ label, value, onChange }: { label: string; value: boolean; onC
 function Calibrate({ status, onClose, onApply }: { status: Status | null; onClose: () => void; onApply: (l: number | null, r: number | null) => void }) {
   const c = status?.calib ?? null;
   const [started, setStarted] = useState(false);
-  const start = () => { setStarted(true); invoke("service_cmd", { cmd: "calibrate" }).catch(() => {}); };
+  // Lead-in so both hands can get to the controller after clicking Start.
+  const [count, setCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (count == null) return;
+    if (count === 0) {
+      setCount(null);
+      setStarted(true);
+      invoke("service_cmd", { cmd: "calibrate" }).catch(() => {});
+      return;
+    }
+    const t = setTimeout(() => setCount(count - 1), 1000);
+    return () => clearTimeout(t);
+  }, [count]);
+  const start = () => { setStarted(false); setCount(5); };
   const ok = (v: number | null) => v != null && v >= 0;
   const fmt = (v: number | null) => (v == null ? "no touch seen, unchanged" : v < 0 ? "thumb moved, try again" : `${(v * 100).toFixed(2)}% of the pad`);
   const pads = status?.pads ?? [];
@@ -389,9 +402,15 @@ function Calibrate({ status, onClose, onApply }: { status: Status | null; onClos
     <div className="modal-back">
       <div className="modal glass card">
         <h2>Calibrate trackpads</h2>
-        {!started || !c ? (
+        {count != null ? (
           <>
-            <p>Rest a thumb lightly on <b>each</b> trackpad, the way you hold it while not moving, and keep still. It takes 4 seconds.</p>
+            <p>Hands on the controller: rest a thumb on each trackpad and keep still.</p>
+            <div className="countdown">{count}</div>
+            <div className="actions"><button className="btn" onClick={() => { setCount(null); onClose(); }}>Cancel</button></div>
+          </>
+        ) : !started || !c ? (
+          <>
+            <p>Rest a thumb lightly on <b>each</b> trackpad, the way you hold it while not moving, and keep still. After Start you get 5 seconds to get your hands on the controller, then it measures for 4.</p>
             <p className="muted">Touching: left {pads[0]?.down ? "yes" : "no"} · right {pads[1]?.down ? "yes" : "no"}</p>
             <div className="actions">
               <button className="btn" onClick={onClose}>Cancel</button>
