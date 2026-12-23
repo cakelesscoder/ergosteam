@@ -11,7 +11,7 @@ export interface Status {
   paused: boolean;
   mode: "desktop" | "xbox";
   calib: null | { running: true; progress: number } | { running: false; left: number | null; right: number | null };
-  pause_reason: "manual" | "game" | null;
+  pause_reason: "manual" | "game" | "steam" | null;
   error: string | null;
   down: string[];
   axes: { lx: number; ly: number; rx: number; ry: number; lt: number; rt: number };
@@ -21,7 +21,7 @@ export interface Status {
 interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean; edge_motion: number; jitter: number }
 interface Stick { mode: string; speed: number; deadzone: number }
 interface Config {
-  general: { pause_in_games: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number; pads_calibrated: boolean; sleep_minutes: number };
+  general: { pause_in_games: boolean; pause_in_steam: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number; pads_calibrated: boolean; sleep_minutes: number };
   pads: { left: Pad; right: Pad };
   sticks: { left: Stick; right: Stick };
   buttons: Record<string, string>;
@@ -170,6 +170,7 @@ export function App() {
                   onChange={(e) => update((c) => void (c.general.xbox_apps = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)))} />
               </div>
               <Toggle label="Pause while a Steam game runs" value={cfg.general.pause_in_games} onChange={(v) => update((c) => void (c.general.pause_in_games = v))} />
+              <Toggle label="Pause while Steam is focused" value={cfg.general.pause_in_steam ?? true} onChange={(v) => update((c) => void (c.general.pause_in_steam = v))} />
               <div className="row">
                 <span className="name">Trackpad calibration</span>
                 <button className="btn" onClick={() => setCalOpen(true)} disabled={!status?.connected}>Calibrate…</button>
@@ -200,7 +201,7 @@ function StatusPill({ status }: { status: Status | null }) {
   if (!status.connected) return <span className="pill off">No controller</span>;
   const bat = status.battery >= 0 ? ` · ${status.battery}%` : "";
   if (status.mode === "xbox" && !status.paused) return <span className="pill ok">Xbox 360 pad{bat}</span>;
-  if (status.paused) return <span className="pill warn">{status.pause_reason === "game" ? "Paused for a Steam game" : "Paused"}{bat}</span>;
+  if (status.paused) return <span className="pill warn">{status.pause_reason === "game" ? "Paused for a Steam game" : status.pause_reason === "steam" ? "Paused while Steam is focused" : "Paused"}{bat}</span>;
   return <span className="pill ok">{status.name}{bat}</span>;
 }
 

@@ -5,6 +5,7 @@
 //! Idle cost: the loop sleeps in SDL_WaitEventTimeout and only ticks fast while a stick is held.
 
 mod config;
+mod focus;
 mod out;
 
 use config::{Action, Config, BUTTONS, LT, RT};
@@ -83,6 +84,8 @@ struct App {
     fingers: [Finger; 2],
     manual_pause: bool,
     game_pause: bool,
+    /// Paused because a Steam window (client or Big Picture) has focus.
+    steam_pause: bool,
     arrows: [bool; 4],
     /// Xbox mode: the controller drives a virtual Xbox 360 pad instead of the mouse/keyboard.
     xpad: Option<out::Xpad>,
@@ -104,7 +107,7 @@ fn runtime_dir() -> PathBuf {
 
 impl App {
     fn paused(&self) -> bool {
-        self.manual_pause || self.game_pause
+        self.manual_pause || self.game_pause || self.steam_pause
     }
 
     /// After CALIB_SECS: per pad, the radius the resting finger stayed within (98th percentile
@@ -213,6 +216,21 @@ impl App {
         if self.xpad.is_some() {
             self.feed_xpad();
         }
+    }
+
+    /// Hand over to Steam Input, or take back. Any roll in progress ends here rather than
+    /// carrying on after the pause.
+    fn yield_to_steam(&mut self, game: bool, focused: bool) {
+        if (game, focused) == (self.game_pause, self.steam_pause) {
+            return;
+        }
+        self.game_pause = game;
+        self.steam_pause = focused;
+        if game || focused {
+            self.release_all();
+            self.fingers.iter_mut().for_each(|f| f.coast = false);
+        }
+        eprintln!("ergosteam: {}", if game { "paused (Steam game)" } else if focused { "paused (Steam focused)" } else { "resumed" });
     }
 
     fn set_paused(&mut self, manual: bool) {
@@ -651,7 +669,7 @@ impl App {
             "battery": battery,
             "paused": self.paused(),
             "mode": if self.xpad.is_some() { "xbox" } else { "desktop" },
-            "pause_reason": if self.manual_pause { Some("manual") } else if self.game_pause { Some("game") } else { None },
+            "pause_reason": if self.manual_pause { Some("manual") } else if self.game_pause { Some("game") } else if self.steam_pause { Some("steam") } else { None },
             "error": self.error,
             "config": config::path(),
             "down": self.down,
@@ -817,6 +835,7 @@ fn main() {
         fingers: Default::default(),
         manual_pause: false,
         game_pause: false,
+        steam_pause: false,
         arrows: [false; 4],
         xpad: None,
         auto_xbox: false,
@@ -837,6 +856,8 @@ fn main() {
     let listener = UnixListener::bind(&sock).expect("bind socket");
     listener.set_nonblocking(true).unwrap();
     let mut clients: Vec<Client> = vec![];
+
+    let steam_focused = focus::watch();
 
     let mut last = Instant::now();
     let mut last_house = Instant::now() - Duration::from_secs(10);
@@ -875,6 +896,9 @@ fn main() {
             }
             got = unsafe { SDL_PollEvent(&mut ev) };
         }
+        // Before tick(), so a trigger pull right after the focus change isn't mapped.
+        let focused = app.cfg.general.pause_in_steam && steam_focused.load(std::sync::atomic::Ordering::Relaxed);
+        app.yield_to_steam(app.game_pause, focused);
         let now = Instant::now();
         app.finish_calibration();
         let dt = now.duration_since(last).as_secs_f32().min(0.02);
@@ -916,13 +940,7 @@ fn main() {
                 app.slept = false;
             }
             let g = app.cfg.general.pause_in_games && steam;
-            if g != app.game_pause {
-                app.game_pause = g;
-                if g {
-                    app.release_all();
-                }
-                eprintln!("ergosteam: {}", if g { "paused (Steam game)" } else { "resumed" });
-            }
+            app.yield_to_steam(g, app.steam_pause);
             // SDL can miss a hidraw node when the receiver re-enumerates (it tries to open
             // it before udev grants access, and never retries). If we're disconnected and a
             // Valve hidraw node exists that we don't hold, re-init the gamepad subsystem.

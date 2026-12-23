@@ -29,6 +29,8 @@ pub struct Config {
 pub struct General {
     /// Stop mapping while a Steam game runs (Steam Input takes over).
     pub pause_in_games: bool,
+    /// Stop mapping while a Steam window (the client or Big Picture) has focus. niri only.
+    pub pause_in_steam: bool,
     /// Holding all of these toggles ergosteam on/off.
     pub toggle: Vec<String>,
     /// Holding all of these switches between desktop mode and Xbox mode (virtual Xbox 360 pad).
@@ -93,7 +95,7 @@ pub struct Stick {
 
 impl Default for General {
     fn default() -> Self {
-        Self { pause_in_games: true, toggle: vec!["steam".into(), "menu".into()], xbox: vec!["steam".into(), "view".into()], xbox_apps: vec!["darner.exe".into()], trigger_threshold: 0.4, click_haptics: 1.0, pads_calibrated: false, sleep_minutes: 10.0 }
+        Self { pause_in_games: true, pause_in_steam: true, toggle: vec!["steam".into(), "menu".into()], xbox: vec!["steam".into(), "view".into()], xbox_apps: vec!["darner.exe".into()], trigger_threshold: 0.4, click_haptics: 1.0, pads_calibrated: false, sleep_minutes: 10.0 }
     }
 }
 impl Default for Pad {

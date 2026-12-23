@@ -61,6 +61,8 @@ when you go back to desktop mode.
 
 **Behaviour**
 - Pauses automatically while a Steam game runs, so Steam Input takes over, and resumes afterwards.
+- Also pauses while a Steam window has focus, Big Picture included, and resumes when you focus
+  something else (`general.pause_in_steam`, on by default). Needs niri: focus comes from its IPC.
 - Steam + Menu (configurable chord) turns it on or off by hand.
 - Sleep: once every screen has been off for `general.sleep_minutes` (default 10, 0 = never;
   slider in the settings app) the controller is switched off. `ergosteam off` does it now.
