@@ -6,7 +6,7 @@ mappable to clicks, key combos or shell commands. On Linux it's built for niri, 
 any compositor because it outputs through ordinary virtual input devices. There's a
 [Windows build](#windows) too.
 
-Version **0.3.0**.
+Version **0.4.0**.
 
 ## Why
 
