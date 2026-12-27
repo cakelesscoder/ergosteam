@@ -1,21 +1,27 @@
-//! Is Steam the focused window? Follows niri's event stream on a background thread.
+//! Is Steam the focused window? Watched on a background thread: niri's event stream on Linux,
+//! the foreground window on Windows.
 
 use sdl3_sys::everything::*;
-use serde_json::Value;
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+#[cfg(not(windows))]
+use {
+    serde_json::Value,
+    std::collections::HashSet,
+    std::io::{BufRead, BufReader, Write},
+    std::os::unix::net::UnixStream,
+};
 
 /// Which windows are Steam's, and which window has focus.
+#[cfg(not(windows))]
 #[derive(Default)]
 struct Windows {
     steam: HashSet<u64>,
     focused: Option<u64>,
 }
 
+#[cfg(not(windows))]
 impl Windows {
     fn window(&mut self, w: &Value) {
         let Some(id) = w["id"].as_u64() else { return };
@@ -58,6 +64,7 @@ impl Windows {
 }
 
 /// Follow focus for the life of the process. Always false when not running under niri.
+#[cfg(not(windows))]
 pub fn watch() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     if let Some(path) = std::env::var_os("NIRI_SOCKET") {
@@ -78,6 +85,7 @@ pub fn watch() -> Arc<AtomicBool> {
     flag
 }
 
+#[cfg(not(windows))]
 fn follow(path: &std::ffi::OsStr, flag: &AtomicBool) -> std::io::Result<()> {
     let mut s = UnixStream::connect(path)?;
     s.write_all(b"\"EventStream\"\n")?;
@@ -102,7 +110,21 @@ fn set(flag: &AtomicBool, on: bool) {
     }
 }
 
-#[cfg(test)]
+/// Follow focus for the life of the process: is the foreground window one of Steam's?
+#[cfg(windows)]
+pub fn watch() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    std::thread::spawn(move || {
+        loop {
+            set(&f, crate::sys::steam_focused());
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    flag
+}
+
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
     use serde_json::json;

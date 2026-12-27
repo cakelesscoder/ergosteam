@@ -7,6 +7,8 @@ import { Controller } from "./Controller";
 export interface Status {
   connected: boolean;
   name: string;
+  /** The connected controller has the light ergosteam can set (a Steam Controller). */
+  led: boolean;
   battery: number;
   paused: boolean;
   mode: "desktop" | "xbox";
@@ -20,7 +22,9 @@ export interface Status {
 
 interface Pad { mode: string; sensitivity: number; accel: number; natural: boolean; smoothing: number; inertia: boolean; friction: number; haptics: number; haptic_step: number; tap: boolean; edge_motion: number; jitter: number }
 interface Stick { mode: string; speed: number; deadzone: number }
+interface Led { color: string; brightness: number }
 interface Config {
+  led?: Led;
   general: { pause_in_games: boolean; pause_in_steam: boolean; toggle: string[]; xbox: string[]; xbox_apps: string[]; trigger_threshold: number; click_haptics: number; pads_calibrated: boolean; sleep_minutes: number };
   pads: { left: Pad; right: Pad };
   sticks: { left: Stick; right: Stick };
@@ -49,8 +53,21 @@ const NIRI = [
   "move-column-left", "move-column-right", "screenshot", "focus-monitor-next",
 ];
 
+/** Light presets: the LED mixes red, green, blue and white, so strong colours look best. */
+const LED_COLORS: [string, string][] = [
+  ["#ff0000", "Red"], ["#ff5a00", "Orange"], ["#ffc800", "Yellow"], ["#00ff00", "Green"], ["#00ffc8", "Teal"],
+  ["#00a0ff", "Sky"], ["#0000ff", "Blue"], ["#8000ff", "Purple"], ["#ff00a0", "Pink"], ["#ffffff", "White"],
+];
+
 export function App() {
   const [cfg, setCfg] = useState<Config | null>(null);
+  const [windows, setWindows] = useState(false);
+  /** Windows: the service starts at sign-in (null = not known, or not Windows). */
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  useEffect(() => {
+    invoke<string>("platform").then((p) => setWindows(p === "windows")).catch(() => {});
+    invoke<boolean | null>("autostart", {}).then(setAutostart).catch(() => {});
+  }, []);
   const [err, setErr] = useState<string | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [sel, setSel] = useState<string | null>("rpad");
@@ -96,7 +113,11 @@ export function App() {
     timer.current = setTimeout(() => {
       pending.current = null;
       invoke("save_config", { value: next })
-        .then(() => setSaved("saved"))
+        .then(() => {
+          setSaved("saved");
+          // Apply now; without this the service notices the file within a couple of seconds.
+          invoke("service_cmd", { cmd: "reload" }).catch(() => {});
+        })
         .catch((e) => setErr(String(e)));
     }, 350);
   };
@@ -144,7 +165,7 @@ export function App() {
           </div>
           {cfg && sel && (
             <div className="glass card">
-              <Detail id={sel} cfg={cfg} update={update} />
+              <Detail id={sel} cfg={cfg} update={update} windows={windows} />
             </div>
           )}
         </section>
@@ -163,10 +184,15 @@ export function App() {
                   ))}
                 </div>
               ))}
+              <h2>Light</h2>
+              <LedEditor led={cfg.led ?? { color: "", brightness: 50 }} set={(fn) => update((c) => { c.led ??= { color: "", brightness: 50 }; fn(c.led); })} windows={windows} unsupported={!!status?.connected && !status.led} />
               <h2>General</h2>
+              {autostart != null && (
+                <Toggle label="Start with Windows" value={autostart} onChange={(v) => invoke<boolean | null>("autostart", { on: v }).then(setAutostart).catch((e) => setErr(String(e)))} />
+              )}
               <div className="row">
                 <span className="name">Xbox mode while running</span>
-                <input className="text" value={(cfg.general.xbox_apps ?? []).join(", ")} placeholder="darner.exe, game.exe" title="Windows programs (Wine/Proton, outside Steam) that switch to Xbox mode while they run"
+                <input className="text" value={(cfg.general.xbox_apps ?? []).join(", ")} placeholder={windows ? "game.exe, other.exe" : "darner.exe, game.exe"} title={windows ? "Programs (outside Steam) that switch to Xbox mode while they run" : "Windows programs (Wine/Proton, outside Steam) that switch to Xbox mode while they run"}
                   onChange={(e) => update((c) => void (c.general.xbox_apps = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)))} />
               </div>
               <Toggle label="Pause while a Steam game runs" value={cfg.general.pause_in_games} onChange={(v) => update((c) => void (c.general.pause_in_games = v))} />
@@ -220,16 +246,51 @@ function describe(a: string | undefined): string {
 }
 
 /** Settings for whatever's selected: its button action, plus pad/stick behaviour. */
-function Detail({ id, cfg, update }: { id: string; cfg: Config; update: (fn: (c: Config) => void) => void }) {
+function Detail({ id, cfg, update, windows }: { id: string; cfg: Config; update: (fn: (c: Config) => void) => void; windows: boolean }) {
   const pad = id === "lpad" ? "left" : id === "rpad" ? "right" : null;
   const stick = id === "ls" ? "left" : id === "rs" ? "right" : null;
   return (
     <>
       <h2>{NAMES[id] ?? id}</h2>
-      <ActionEditor value={cfg.buttons[id] ?? "none"} onChange={(v) => update((c) => void (c.buttons[id] = v))} />
+      <ActionEditor value={cfg.buttons[id] ?? "none"} onChange={(v) => update((c) => void (c.buttons[id] = v))} windows={windows} />
       {pad && <PadEditor p={cfg.pads[pad]} set={(fn) => update((c) => fn(c.pads[pad]))} />}
       {stick && <StickEditor s={cfg.sticks[stick]} set={(fn) => update((c) => fn(c.sticks[stick]))} />}
     </>
+  );
+}
+
+/** The light above the Steam button: the controller's own colour, the pywal accent, or one you pick; and how bright. */
+function LedEditor({ led, set, windows, unsupported }: { led: Led; set: (fn: (l: Led) => void) => void; windows: boolean; unsupported: boolean }) {
+  const c = led.color.trim().toLowerCase();
+  const mode = !c ? "own" : c.startsWith("pywal") ? "pywal" : "custom";
+  const hex = /^#[0-9a-f]{6}$/.test(c) ? c : "#ff5a00";
+  // The typed colour is only saved once it's a whole one, so half-typed values don't reach the service.
+  const [text, setText] = useState(led.color);
+  useEffect(() => setText(led.color), [led.color]);
+  const modes: [string, string][] = [["own", "Controller's own"], ...(windows && mode !== "pywal" ? [] : [["pywal", "Pywal accent"] as [string, string]]), ["custom", "Custom"]];
+  return (
+    <div className="led">
+      <Seg value={mode} options={modes} onPick={(m) => set((l) => void (l.color = m === "own" ? "" : m === "pywal" ? "pywal" : hex))} />
+      {mode === "own" && <p className="muted">The controller shows how it's connected: white on the puck, blue on Bluetooth, green on USB.</p>}
+      {mode === "pywal" && <p className="muted"><span className="swatch on" style={{ background: "var(--accent)" }} /> Follows your pywal palette, brightened for the light, and changes when you run wal.</p>}
+      {mode === "custom" && (
+        <div className="swatches">
+          {LED_COLORS.map(([v, name]) => (
+            <button key={v} className={"swatch" + (c === v ? " on" : "")} style={{ background: v }} title={name} onClick={() => set((l) => void (l.color = v))} />
+          ))}
+          <input type="color" className="swatch pick" value={hex} title="Pick any colour" onChange={(e) => set((l) => void (l.color = e.target.value.toLowerCase()))} />
+          <input className="text hex" value={text} placeholder="#ff5a00" spellCheck={false} onBlur={() => setText(led.color)}
+            onChange={(e) => {
+              const t = e.target.value.trim().toLowerCase();
+              setText(t);
+              const m = /^#?([0-9a-f]{6})$/.exec(t);
+              if (m) set((l) => void (l.color = `#${m[1]}`));
+            }} />
+        </div>
+      )}
+      <Slider label="Brightness" min={0} max={100} step={5} value={led.brightness} fmt={(v) => (v ? `${v}%` : "Off")} onChange={(v) => set((l) => void (l.brightness = v))} />
+      {unsupported ? <p className="muted">This controller's light can't be set.</p> : <p className="muted">While charging, the controller pulses its own colour instead.</p>}
+    </div>
   );
 }
 
@@ -266,7 +327,7 @@ function StickEditor({ s, set }: { s: Stick; set: (fn: (s: Stick) => void) => vo
 
 const KIND: [string, string][] = [["none", "Nothing"], ["click", "Mouse click"], ["key", "Keys"], ["cmd", "Command"], ["scroll", "Scroll"], ["toggle", "Toggle ergosteam"]];
 
-function ActionEditor({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function ActionEditor({ value, onChange, windows }: { value: string; onChange: (v: string) => void; windows: boolean }) {
   const [kind, ...rest] = value.split(":");
   const arg = rest.join(":");
   const setKind = (k: string) => onChange({ none: "none", toggle: "toggle", click: "click:left", key: "key:", cmd: "cmd:", scroll: "scroll:down" }[k] ?? "none");
@@ -278,12 +339,14 @@ function ActionEditor({ value, onChange }: { value: string; onChange: (v: string
       {kind === "key" && <KeyRecorder value={arg} onChange={(v) => onChange(`key:${v}`)} />}
       {kind === "cmd" && (
         <>
-          <input className="text" value={arg} placeholder="shell command, e.g. niri msg action toggle-overview" onChange={(e) => onChange(`cmd:${e.target.value}`)} />
-          <div className="chips">
-            {NIRI.map((n) => (
-              <button key={n} className={"chip" + (arg === `niri msg action ${n}` ? " on" : "")} onClick={() => onChange(`cmd:niri msg action ${n}`)}>{n}</button>
-            ))}
-          </div>
+          <input className="text" value={arg} placeholder={windows ? "command, e.g. explorer.exe shell:Downloads" : "shell command, e.g. niri msg action toggle-overview"} onChange={(e) => onChange(`cmd:${e.target.value}`)} />
+          {!windows && (
+            <div className="chips">
+              {NIRI.map((n) => (
+                <button key={n} className={"chip" + (arg === `niri msg action ${n}` ? " on" : "")} onClick={() => onChange(`cmd:niri msg action ${n}`)}>{n}</button>
+              ))}
+            </div>
+          )}
         </>
       )}
     </div>

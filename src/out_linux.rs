@@ -2,11 +2,17 @@
 //! In Xbox mode, also a virtual Xbox 360 pad laid out like the kernel's xpad driver, so
 //! browsers (Gamepad API), Wine/Proton and SDL games see a standard XInput controller.
 
+use crate::keys::{self, Key};
 use evdev::uinput::VirtualDevice;
 use evdev::{AbsInfo, AbsoluteAxisCode as A, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode, RelativeAxisCode as R, UinputAbsSetup};
 
 /// Product version of our virtual pad, so ergosteam never opens its own pad as a controller.
 pub const XPAD_VERSION: u16 = 0xE570;
+
+/// Is this gamepad our own virtual pad?
+pub fn is_own_pad(vendor: u16, _product: u16, version: u16, _xbox_mode: bool) -> bool {
+    vendor == 0x045e && version == XPAD_VERSION
+}
 
 /// Buttons, in xpad's codes.
 pub const PAD_BUTTONS: [KeyCode; 11] = [
@@ -76,15 +82,11 @@ pub struct Out {
     pending: Vec<InputEvent>,
 }
 
-fn is_mouse(k: KeyCode) -> bool {
-    (0x110..0x118).contains(&k.code())
-}
-
 impl Out {
     pub fn new() -> std::io::Result<Out> {
         let mut mk = AttributeSet::<KeyCode>::new();
-        for k in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE, KeyCode::BTN_SIDE, KeyCode::BTN_EXTRA] {
-            mk.insert(k);
+        for k in keys::MOUSE_BUTTONS {
+            mk.insert(KeyCode::new(k));
         }
         let mut rel = AttributeSet::<R>::new();
         for r in [R::REL_X, R::REL_Y, R::REL_WHEEL, R::REL_HWHEEL, R::REL_WHEEL_HI_RES, R::REL_HWHEEL_HI_RES] {
@@ -99,9 +101,9 @@ impl Out {
         Ok(Out { mouse, kbd, rx: 0.0, ry: 0.0, wx: 0.0, wy: 0.0, wx_notch: 0, wy_notch: 0, pending: vec![] })
     }
 
-    pub fn key(&mut self, k: KeyCode, down: bool) {
-        let ev = InputEvent::new(EventType::KEY.0, k.code(), down as i32);
-        if is_mouse(k) { self.pending.push(ev) } else { let _ = self.kbd.emit(&[ev]); }
+    pub fn key(&mut self, k: Key, down: bool) {
+        let ev = InputEvent::new(EventType::KEY.0, k, down as i32);
+        if keys::is_mouse(k) { self.pending.push(ev) } else { let _ = self.kbd.emit(&[ev]); }
     }
 
     /// Pointer motion in pixels (fractions carried over).

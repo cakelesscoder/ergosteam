@@ -1,26 +1,40 @@
-//! ergosteam: Steam Controller as a desktop mouse/keyboard on Wayland.
+//! ergosteam: Steam Controller as a desktop mouse/keyboard, on Linux (Wayland) and Windows.
 //!
-//! Reads the controller with SDL3 (HIDAPI, works with or without Steam) and writes to a virtual
-//! uinput mouse + keyboard, so the cursor, clicks, scrolling and keys reach niri and every app.
+//! Reads the controller with SDL3 (HIDAPI, works with or without Steam). On Linux it writes to a
+//! virtual uinput mouse + keyboard, so the cursor, clicks, scrolling and keys reach niri and every
+//! app; on Windows it injects the same with SendInput.
 //! Idle cost: the loop sleeps in SDL_WaitEventTimeout and only ticks fast while a stick is held.
+
+// No console window on Windows: the service runs in the background (see sys_windows::init).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config;
 mod focus;
+mod keys;
+#[cfg(not(windows))]
+#[path = "out_linux.rs"]
 mod out;
+#[cfg(windows)]
+#[path = "out_windows.rs"]
+mod out;
+#[cfg(not(windows))]
+#[path = "sys_linux.rs"]
+mod sys;
+#[cfg(windows)]
+#[path = "sys_windows.rs"]
+mod sys;
 
 use config::{Action, Config, BUTTONS, LT, RT};
 use sdl3_sys::everything::*;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
+use sys::Stream;
 
 struct Client {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    stream: Stream,
+    reader: BufReader<Stream>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -63,6 +77,13 @@ const CALIB_SECS: f32 = 4.0;
 const HAPTIC_TICK: u8 = 1;
 const HAPTIC_CLICK: u8 = 2;
 
+/// A colour for the controller's RGBW light: what red, green and blue share goes to the white
+/// LED, and each channel is scaled to the controller's 0-200.
+fn rgbw([r, g, b]: [u8; 3]) -> [u8; 4] {
+    let w = r.min(g).min(b);
+    [r - w, g - w, b - w, w].map(|v| (v as u16 * 200 / 255) as u8)
+}
+
 fn alpha(dt: f32, cutoff: f32) -> f32 {
     1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * cutoff * dt))
 }
@@ -75,9 +96,15 @@ struct App {
     out: out::Out,
     pad: *mut SDL_Gamepad,
     pad_id: SDL_JoystickID,
-    /// The controller's hidraw node: haptic effects (tick/click) go straight to the pad actuators.
-    hid: Option<std::fs::File>,
+    /// The controller's HID device: haptic effects (tick/click) go straight to the pad actuators.
+    hid: Option<sys::Hid>,
     name: String,
+    /// It's a Steam Controller (2026), which takes the LED commands.
+    steam_controller: bool,
+    /// Send the LED settings once more then: the first send, right at connection, can be lost.
+    led_retry: Option<Instant>,
+    /// `led.color = "pywal"`: the palette file's time when it was last read (None = missing).
+    wal_mtime: Option<SystemTime>,
     /// Buttons currently down (by name) and the action each fired, so release matches press.
     held: HashMap<String, Action>,
     down: Vec<String>,
@@ -99,10 +126,6 @@ struct App {
     /// When every screen went off (None = a screen is on), and whether the pad was put to sleep since.
     screens_off: Option<Instant>,
     slept: bool,
-}
-
-fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
 impl App {
@@ -197,14 +220,61 @@ impl App {
                 Err(e) => err = Some(format!("{k}: {e}")),
             }
         }
+        if let Err(e) = config::LedColor::parse(&cfg.led.color) {
+            err = Some(e);
+        }
         if let Some(e) = &err {
             eprintln!("ergosteam: {e}");
         }
         self.release_all();
+        let led = cfg.led != self.cfg.led;
         self.cfg = cfg;
         self.actions = actions;
         self.error = err;
         self.cfg_mtime = std::fs::metadata(config::path()).and_then(|m| m.modified()).ok();
+        if led {
+            self.apply_led();
+        }
+    }
+
+    /// Send the controller a command (feature report 1: command, payload length, payload).
+    fn feature(&mut self, msg: &[u8]) -> bool {
+        let mut r = [0u8; 64];
+        r[0] = 0x01;
+        r[1..1 + msg.len()].copy_from_slice(msg);
+        unsafe { SDL_SendGamepadEffect(self.pad, r.as_ptr() as *const _, r.len() as i32) }
+    }
+
+    /// The light above the Steam button. Brightness is controller setting 45 (0-100). A colour
+    /// of our own needs setting 37 (LED override) on, and the colour sent as R, G, B, W with
+    /// command 0xC5; with the override off the controller shows its connection colour again.
+    /// The controller forgets all of it when it powers off, so this runs on every connection.
+    fn apply_led(&mut self) {
+        if self.pad.is_null() || !self.steam_controller {
+            return;
+        }
+        let rgb = match config::LedColor::parse(&self.cfg.led.color) {
+            Ok(config::LedColor::Rgb(c)) => Some(c),
+            Ok(config::LedColor::Pywal(n)) => {
+                self.wal_mtime = wal_mtime();
+                let c = pywal(n);
+                if c.is_none() {
+                    eprintln!("ergosteam: led.color is pywal, but {} has no colour {n}", sys::pywal_file().display());
+                }
+                c.map(config::vivid)
+            }
+            _ => None,
+        };
+        let level = self.cfg.led.brightness.clamp(0.0, 100.0).round() as u8;
+        // Colour first, so switching the override on doesn't flash the colour from last time.
+        if let Some(c) = rgb {
+            let [r, g, b, w] = rgbw(c);
+            self.feature(&[0xc5, 4, r, g, b, w]);
+        }
+        let ok = self.feature(&[0x87, 6, 37, rgb.is_some() as u8, 0, 45, level, 0]);
+        if !ok {
+            eprintln!("ergosteam: couldn't set the LED");
+        }
     }
 
     fn release_all(&mut self) {
@@ -229,6 +299,9 @@ impl App {
         if game || focused {
             self.release_all();
             self.fingers.iter_mut().for_each(|f| f.coast = false);
+        } else {
+            // Steam sets the LED brightness to its own liking while it has the controller.
+            self.apply_led();
         }
         eprintln!("ergosteam: {}", if game { "paused (Steam game)" } else if focused { "paused (Steam focused)" } else { "resumed" });
     }
@@ -251,9 +324,7 @@ impl App {
                     ks.iter().rev().for_each(|k| self.out.key(*k, false));
                 }
             }
-            Action::Cmd(c) if down => {
-                let _ = std::process::Command::new("sh").arg("-c").arg(c).spawn();
-            }
+            Action::Cmd(c) if down => sys::spawn(c),
             Action::Scroll(x, y) if down => self.out.scroll(*x as f32, *y as f32),
             Action::Toggle if down => {
                 let m = !self.manual_pause;
@@ -337,7 +408,7 @@ impl App {
         }
         let db = (20.0 * strength.min(2.0).log10()).clamp(-40.0, 6.0) as i8;
         if let Some(h) = &mut self.hid {
-            if h.write(&[0x82, pad as u8, kind, db as u8]).is_ok() {
+            if h.write(&[0x82, pad as u8, kind, db as u8]) {
                 return;
             }
         }
@@ -471,11 +542,9 @@ impl App {
     }
 
     fn set_arrows(&mut self, want: [bool; 4]) {
-        use evdev::KeyCode as K;
-        let keys = [K::KEY_UP, K::KEY_DOWN, K::KEY_LEFT, K::KEY_RIGHT];
         for i in 0..4 {
             if want[i] != self.arrows[i] {
-                self.out.key(keys[i], want[i]);
+                self.out.key(keys::ARROWS[i], want[i]);
             }
         }
         self.arrows = want;
@@ -588,11 +657,10 @@ impl App {
         if !self.pad.is_null() {
             return;
         }
+        let (vendor, product, version) = unsafe { (SDL_GetGamepadVendorForID(id), SDL_GetGamepadProductForID(id), SDL_GetGamepadProductVersionForID(id)) };
         // Never our own virtual Xbox pad.
-        unsafe {
-            if SDL_GetGamepadVendorForID(id) == 0x045e && SDL_GetGamepadProductVersionForID(id) == out::XPAD_VERSION {
-                return;
-            }
+        if out::is_own_pad(vendor, product, version, self.xpad.is_some()) {
+            return;
         }
         let g = unsafe { SDL_OpenGamepad(id) };
         if g.is_null() {
@@ -600,18 +668,16 @@ impl App {
         }
         self.pad = g;
         self.pad_id = id;
-        self.hid = unsafe {
-            let p = SDL_GetGamepadPath(g);
-            if p.is_null() { None } else {
-                let path = CStr::from_ptr(p).to_string_lossy().into_owned();
-                std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()
-            }
-        };
+        self.hid = sys::Hid::open(g);
+        // Valve: wired (1302), Bluetooth (1303), or through a puck (1304, 1305).
+        self.steam_controller = vendor == 0x28de && (0x1302..=0x1305).contains(&product);
         self.name = unsafe {
             let n = SDL_GetGamepadName(g);
             if n.is_null() { "Gamepad".into() } else { CStr::from_ptr(n).to_string_lossy().into_owned() }
         };
         eprintln!("ergosteam: connected {}", self.name);
+        self.apply_led();
+        self.led_retry = Some(Instant::now() + Duration::from_secs(3));
     }
 
     fn close(&mut self, id: SDL_JoystickID) {
@@ -622,6 +688,8 @@ impl App {
         self.down.clear();
         self.fingers = Default::default();
         self.hid = None;
+        self.steam_controller = false;
+        self.led_retry = None;
         unsafe { SDL_CloseGamepad(self.pad) };
         self.pad = std::ptr::null_mut();
         eprintln!("ergosteam: disconnected");
@@ -647,9 +715,7 @@ impl App {
             return false;
         }
         self.release_all();
-        let mut r = [0u8; 64];
-        r[..7].copy_from_slice(&[0x01, 0x9f, 0x04, b'o', b'f', b'f', b'!']);
-        let ok = unsafe { SDL_SendGamepadEffect(self.pad, r.as_ptr() as *const _, r.len() as i32) };
+        let ok = self.feature(&[0x9f, 4, b'o', b'f', b'f', b'!']);
         eprintln!("ergosteam: power off {}", if ok { "sent" } else { "failed" });
         ok
     }
@@ -666,6 +732,7 @@ impl App {
         serde_json::json!({
             "connected": !self.pad.is_null(),
             "name": self.name,
+            "led": self.steam_controller,
             "battery": battery,
             "paused": self.paused(),
             "mode": if self.xpad.is_some() { "xbox" } else { "desktop" },
@@ -689,66 +756,25 @@ impl App {
     }
 }
 
-/// (Steam game running, a listed Wine program running).
-/// Steam game: Steam's launch wrapper ("reaper ... SteamLaunch") exists.
-/// Wine program: argv[0] is a Windows path (`Z:\...\darner.exe`) whose file name is in `apps`.
-/// Only listed programs count: plenty of Wine apps aren't games.
-fn games_running(apps: &[String]) -> (bool, bool) {
-    let (mut steam, mut wine) = (false, false);
-    let Ok(dir) = std::fs::read_dir("/proc") else { return (false, false) };
-    for e in dir.flatten() {
-        let name = e.file_name();
-        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-            continue;
-        }
-        let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-        let arg0 = cmd.split(|b| *b == 0).next().unwrap_or_default().to_ascii_lowercase();
-        if arg0.ends_with(b"reaper") || arg0.ends_with(b"/reaper") {
-            if cmd.windows(11).any(|w| w == b"SteamLaunch") {
-                steam = true;
-            }
-        } else if !wine && arg0.len() > 3 && arg0[1] == b':' && arg0[2] == b'\\' {
-            let file = arg0.rsplit(|b| *b == b'\\').next().unwrap_or_default();
-            wine = apps.iter().any(|a| a.to_ascii_lowercase().as_bytes() == file);
-        }
-    }
-    (steam, wine)
+fn wal_mtime() -> Option<SystemTime> {
+    std::fs::metadata(sys::pywal_file()).and_then(|m| m.modified()).ok()
 }
 
-/// True when no connected display is powered on (DRM DPMS; niri's power-off-monitors sets it).
-fn screens_off() -> bool {
-    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else { return false };
-    let mut any = false;
-    for e in dir.flatten() {
-        let p = e.path();
-        if std::fs::read_to_string(p.join("status")).map(|s| s.trim() == "connected").unwrap_or(false) {
-            any = true;
-            if std::fs::read_to_string(p.join("dpms")).map(|s| s.trim() == "On").unwrap_or(true) {
-                return false;
-            }
-        }
-    }
-    any
+/// Colour `n` of the pywal palette (~/.cache/wal/colors.json).
+fn pywal(n: usize) -> Option<[u8; 3]> {
+    let text = std::fs::read_to_string(sys::pywal_file()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    config::rgb(v["colors"][format!("color{n}")].as_str()?)
 }
 
-/// Valve (28DE) hidraw nodes this process doesn't have open, identified by sysfs path
-/// (which changes every time the receiver re-enumerates, unlike the hidrawN name).
-fn unheld_valve_hidraw() -> Vec<String> {
-    let held: Vec<String> = std::fs::read_dir("/proc/self/fd")
-        .map(|d| d.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()).map(|p| p.to_string_lossy().into_owned()).collect())
-        .unwrap_or_default();
-    let Ok(dir) = std::fs::read_dir("/sys/class/hidraw") else { return vec![] };
-    let mut v: Vec<String> = dir
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let valve = std::fs::read_to_string(e.path().join("device/uevent")).map(|u| u.contains("000028DE")).unwrap_or(false);
-            valve && !held.iter().any(|h| h == &format!("/dev/{name}"))
-        })
-        .filter_map(|e| std::fs::canonicalize(e.path()).ok().map(|p| p.to_string_lossy().into_owned()))
-        .collect();
-    v.sort();
-    v
+/// Connect to the running service, or exit saying it isn't running.
+fn service() -> Stream {
+    let Ok(s) = sys::connect() else {
+        eprintln!("ergosteam: service not running");
+        std::process::exit(1);
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    s
 }
 
 /// `ergosteam mode [xbox|desktop|toggle]`: ask the running service, print
@@ -764,11 +790,7 @@ fn cli_mode(arg: Option<&str>) -> ! {
             std::process::exit(2);
         }
     };
-    let Ok(mut s) = UnixStream::connect(runtime_dir().join("ergosteam.sock")) else {
-        eprintln!("ergosteam: service not running");
-        std::process::exit(1);
-    };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut s = service();
     if let Some(c) = cmd {
         let _ = writeln!(s, "{c}");
     }
@@ -790,22 +812,30 @@ fn cli_mode(arg: Option<&str>) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("off") {
-        let Ok(mut s) = UnixStream::connect(runtime_dir().join("ergosteam.sock")) else {
-            eprintln!("ergosteam: service not running");
-            std::process::exit(1);
-        };
-        let _ = writeln!(s, "off");
-        // Wait for the first status line so the command is read before we hang up.
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = BufReader::new(s).read_line(&mut String::new());
-        std::process::exit(0);
+    let arg = args.get(1).map(String::as_str);
+    sys::init(arg.is_none());
+    match arg {
+        None => {}
+        // `off`: switch the controller off. `quit`: stop the service.
+        Some(c @ ("off" | "quit")) => {
+            let mut s = service();
+            let _ = writeln!(s, "{c}");
+            // Wait for the first status line so the command is read before we hang up.
+            let _ = BufReader::new(s).read_line(&mut String::new());
+            std::process::exit(0);
+        }
+        Some("mode") => cli_mode(args.get(2).map(String::as_str)),
+        #[cfg(windows)]
+        Some("autostart") => std::process::exit(sys::autostart(args.get(2).map(String::as_str))),
+        Some("--version" | "-V" | "version") => {
+            println!("ergosteam {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some(_) => {
+            eprintln!("usage: ergosteam [mode [status|xbox|desktop|toggle] | off | quit{}]", if cfg!(windows) { " | autostart [on|off]" } else { "" });
+            std::process::exit(2);
+        }
     }
-    if args.get(1).map(String::as_str) == Some("mode") {
-        cli_mode(args.get(2).map(String::as_str));
-    }
-    // Child processes from cmd: actions are reaped automatically.
-    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
     unsafe {
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
         if !SDL_Init(SDL_INIT_GAMEPAD) {
@@ -816,7 +846,7 @@ fn main() {
     let out = match out::Out::new() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("ergosteam: can't create uinput devices ({e}); is /dev/uinput writable (input group)?");
+            eprintln!("ergosteam: can't create the virtual mouse and keyboard ({e}){}", if cfg!(windows) { "" } else { "; is /dev/uinput writable (input group)?" });
             std::process::exit(1);
         }
     };
@@ -830,6 +860,9 @@ fn main() {
         pad_id: SDL_JoystickID(0),
         hid: None,
         name: String::new(),
+        steam_controller: false,
+        led_retry: None,
+        wal_mtime: None,
         held: HashMap::new(),
         down: vec![],
         fingers: Default::default(),
@@ -847,14 +880,17 @@ fn main() {
     };
     app.reload();
 
-    let sock = runtime_dir().join("ergosteam.sock");
-    if UnixStream::connect(&sock).is_ok() {
-        eprintln!("ergosteam: already running");
-        std::process::exit(0);
-    }
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).expect("bind socket");
-    listener.set_nonblocking(true).unwrap();
+    let mut listener = match sys::Listener::bind() {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            eprintln!("ergosteam: already running");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("ergosteam: can't open the status socket: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut clients: Vec<Client> = vec![];
 
     let steam_focused = focus::watch();
@@ -874,7 +910,7 @@ fn main() {
             unsafe {
                 if t == SDL_EVENT_QUIT.0 {
                     app.release_all();
-                    let _ = std::fs::remove_file(&sock);
+                    listener.close();
                     return;
                 } else if t == SDL_EVENT_GAMEPAD_ADDED.0 {
                     app.open(ev.gdevice.which);
@@ -914,22 +950,28 @@ fn main() {
                 app.reload();
                 eprintln!("ergosteam: config reloaded");
             }
-            let (steam, wine) = games_running(&app.cfg.general.xbox_apps);
-            // Listed Wine game outside Steam (Steam games get Steam Input): Xbox mode while it runs.
+            let (steam, wine) = sys::games_running(&app.cfg.general.xbox_apps);
+            // Listed game outside Steam (Steam games get Steam Input): Xbox mode while it runs.
             let wine = wine && !steam;
             if wine != app.wine_game {
                 app.wine_game = wine;
                 if wine && app.xpad.is_none() {
                     app.set_xbox(true);
                     app.auto_xbox = true;
-                    eprintln!("ergosteam: Wine game running");
+                    eprintln!("ergosteam: listed game running");
                 } else if !wine && app.auto_xbox {
                     app.set_xbox(false);
                     app.auto_xbox = false;
                 }
             }
             // Sleep: once the screens have been off `sleep_minutes`, switch the controller off.
-            if screens_off() {
+            // The LED again: a few seconds after connecting, and when `wal` has made a new palette.
+            let new_palette = app.cfg.led.color.trim().to_lowercase().starts_with("pywal") && wal_mtime() != app.wal_mtime;
+            if app.led_retry.is_some_and(|t| now >= t) || new_palette {
+                app.led_retry = None;
+                app.apply_led();
+            }
+            if sys::screens_off() {
                 let since = *app.screens_off.get_or_insert(now);
                 let mins = app.cfg.general.sleep_minutes;
                 if mins > 0.0 && !app.slept && !app.pad.is_null() && now.duration_since(since).as_secs_f32() > mins * 60.0 {
@@ -941,26 +983,26 @@ fn main() {
             }
             let g = app.cfg.general.pause_in_games && steam;
             app.yield_to_steam(g, app.steam_pause);
-            // SDL can miss a hidraw node when the receiver re-enumerates (it tries to open
-            // it before udev grants access, and never retries). If we're disconnected and a
-            // Valve hidraw node exists that we don't hold, re-init the gamepad subsystem.
-            // Only once per distinct set, since some receiver interfaces are never opened.
+            // SDL can miss a controller when the receiver re-enumerates (see
+            // sys::unopened_controllers). If we're disconnected and there's a controller we
+            // don't hold, re-init the gamepad subsystem. Only once per distinct set, since
+            // some receiver interfaces are never opened.
             if app.pad.is_null() && now.duration_since(last_rescan) > Duration::from_secs(5) {
-                let unheld = unheld_valve_hidraw();
+                let unheld = sys::unopened_controllers();
                 if !unheld.is_empty() && unheld != rescanned_for {
                     last_rescan = now;
                     rescanned_for = unheld;
-                eprintln!("ergosteam: rescanning for controller");
-                unsafe {
-                    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-                    SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+                    eprintln!("ergosteam: rescanning for controller");
+                    unsafe {
+                        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+                        SDL_InitSubSystem(SDL_INIT_GAMEPAD);
                     }
                 }
             }
         }
 
         // Status socket: UI clients get live state ~30x/s and can send commands.
-        while let Ok((s, _)) = listener.accept() {
+        while let Some(s) = listener.accept() {
             let _ = s.set_nonblocking(true);
             if let Ok(r) = s.try_clone() {
                 clients.push(Client { stream: s, reader: BufReader::new(r) });
@@ -984,6 +1026,13 @@ fn main() {
                     "reload" => app.reload(),
                     "off" => {
                         app.power_off();
+                    }
+                    "quit" => {
+                        eprintln!("ergosteam: quit");
+                        app.release_all();
+                        app.out.flush();
+                        listener.close();
+                        return;
                     }
                     "calibrate" => {
                         app.release_all();

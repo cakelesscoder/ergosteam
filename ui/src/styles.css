@@ -83,6 +83,16 @@ h2 { margin: 2px 0 10px; font-size: 15px; font-weight: 650; }
 .chip:hover { color: var(--fg); border-color: var(--accent); }
 .chip.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 .sub { margin-top: 6px; }
+.led p { margin: 2px 0 8px; font-size: 12.5px; }
+.swatches { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 2px 0 8px; }
+.swatch { display: inline-block; width: 24px; height: 24px; padding: 0; border-radius: 50%; border: 2px solid var(--line); vertical-align: middle; }
+.swatch:hover { border-color: var(--fg); }
+.led p .swatch { width: 16px; height: 16px; margin-right: 6px; }
+.swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--accent); }
+.swatch.pick { -webkit-appearance: none; appearance: none; background: conic-gradient(red, yellow, lime, cyan, blue, magenta, red); cursor: pointer; overflow: hidden; }
+.swatch.pick::-webkit-color-swatch-wrapper { padding: 0; }
+.swatch.pick::-webkit-color-swatch { border: 0; opacity: 0; }
+.text.hex { width: 96px; padding: 5px 8px; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12.5px; }
 
 .slider { display: grid; grid-template-columns: 150px 1fr 64px; align-items: center; gap: 12px; padding: 6px 0; }
 .slider .val { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
